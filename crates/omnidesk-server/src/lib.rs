@@ -1,5 +1,10 @@
 //! Multi-node signaling, dual-port RFC 5780 STUN, dynamic Ed25519 `NetMap` coordinator,
-//! and Syncthing-style `PeerRelay` matchmaker server.
+//! dedicated E2EE blind UDP relay (`21117/udp`), and Syncthing-style `PeerRelay` matchmaker server.
+
+pub mod console_sync;
+pub mod relay;
+
+pub use relay::DEFAULT_RELAY_PORT;
 
 use axum::{
     Json, Router,
@@ -95,6 +100,9 @@ pub struct ServerClusterState {
     pub root_vk: VerifyingKey,
     pub admin_token: Option<String>,
     pub peers: DashMap<String, RegisteredPeer>,
+    pub relay: Arc<relay::DedicatedBlindRelay>,
+    pub public_relay_addr: RwLock<Option<SocketAddr>>,
+    pub allowed_group_hash: RwLock<Option<[u8; 32]>>,
     revision: AtomicU64,
     signal_nodes: RwLock<Vec<SignalNodeInfo>>,
     netmap_tx: broadcast::Sender<SignedNetMap>,
@@ -120,10 +128,46 @@ impl ServerClusterState {
             root_vk,
             admin_token: admin_token.filter(|t| !t.trim().is_empty()),
             peers: DashMap::new(),
+            relay: Arc::new(relay::DedicatedBlindRelay::default()),
+            public_relay_addr: RwLock::new(None),
+            allowed_group_hash: RwLock::new(None),
             revision: AtomicU64::new(1),
             signal_nodes: RwLock::new(initial_nodes),
             netmap_tx,
         })
+    }
+
+    pub fn set_public_relay_addr(&self, addr: SocketAddr) {
+        *self.public_relay_addr.write() = Some(addr);
+    }
+
+    pub fn apply_console_directive(&self, dir: &console_sync::ServerConfigDirective) {
+        self.relay.set_enabled(dir.relay_enabled);
+        self.relay.set_max_mbps(dir.max_relay_mbps);
+        if let Ok(bytes) = hex::decode(dir.allowed_group_hash_hex.trim())
+            && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            *self.allowed_group_hash.write() = Some(arr);
+        }
+
+        let mut netmap_mutated = false;
+        {
+            let mut list = self.signal_nodes.write();
+            if let Some(node) = list.iter_mut().find(|n| n.node_id == self.node_id)
+                && (node.weight != dir.weight
+                    || node.status != dir.status
+                    || node.region_id != dir.region_id)
+            {
+                node.weight = dir.weight;
+                node.status = dir.status;
+                node.region_id = dir.region_id.clone();
+                netmap_mutated = true;
+            }
+        }
+        if netmap_mutated {
+            self.revision.fetch_add(1, Ordering::SeqCst);
+            let _ = self.netmap_tx.send(self.current_signed_netmap());
+        }
     }
 
     pub fn now_unix() -> i64 {
@@ -144,11 +188,14 @@ impl ServerClusterState {
     }
 
     pub fn current_telemetry(&self) -> NodeTelemetry {
+        let now = Self::now_unix();
+        let relay_bps = self.relay.used_bandwidth_bps(now);
         NodeTelemetry {
-            active_users: self.peers.len() as u32,
+            active_users: (self.peers.len() as u32)
+                .saturating_add(self.relay.active_relay_count(now)),
             max_users: 50_000,
-            used_bandwidth_bps: (self.peers.len() as u64) * 32_000,
-            max_bandwidth_bps: 10_000_000_000,
+            used_bandwidth_bps: ((self.peers.len() as u64) * 32_000).saturating_add(relay_bps),
+            max_bandwidth_bps: u64::from(self.relay.max_mbps()).saturating_mul(1_000_000),
             cpu_usage_ratio: 0.12,
             server_egress_loss: 0.0,
         }
@@ -356,12 +403,51 @@ impl ServerClusterState {
                         }
                     }
                 } else {
-                    let err = SignalEnvelope::Error {
-                        code: "NO_PEER_RELAY_AVAILABLE".into(),
-                        message: "No eligible PeerRelay helper online".into(),
-                    };
-                    if let Ok(bytes) = encode_frame(&err) {
-                        let _ = socket.send_to(&bytes, src).await;
+                    let allowed_group = *self.allowed_group_hash.read();
+                    let public_relay_opt = *self.public_relay_addr.read();
+                    let group_permitted = allowed_group.is_none() || group_hash == allowed_group;
+                    if let Some(relay_addr) = public_relay_opt
+                        && self.relay.is_enabled()
+                        && group_permitted
+                    {
+                        let mut session_tag = [0u8; 16];
+                        OsRng.fill_bytes(&mut session_tag);
+                        let expires_at_unix = now + 3600;
+                        self.relay.allocate_slot(session_tag, expires_at_unix, now);
+                        let grant = sign_peer_relay_grant(
+                            &self.root_sk,
+                            PeerRelayGrantPayload {
+                                grant_id: Uuid::new_v4(),
+                                session_tag,
+                                max_kbps: self.relay.max_mbps().saturating_mul(1000),
+                                max_bytes: 10 * 1024 * 1024 * 1024,
+                                expires_at_unix,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+
+                        let ready = SignalEnvelope::PeerRelayReady {
+                            session_id,
+                            relay_addr,
+                            session_tag,
+                            grant,
+                        };
+                        if let Ok(bytes) = encode_frame(&ready) {
+                            let _ = socket.send_to(&bytes, src).await;
+                            if let Some(target) = self.peers.get(&target_device_id) {
+                                let _ = socket.send_to(&bytes, target.observed_addr).await;
+                            }
+                        }
+                    } else {
+                        let err = SignalEnvelope::Error {
+                            code: "NO_PEER_RELAY_AVAILABLE".into(),
+                            message:
+                                "No eligible PeerRelay helper or permitted dedicated relay online"
+                                    .into(),
+                        };
+                        if let Ok(bytes) = encode_frame(&err) {
+                            let _ = socket.send_to(&bytes, src).await;
+                        }
                     }
                 }
             }
@@ -385,6 +471,9 @@ pub struct HealthStatus {
     pub node_id: String,
     pub netmap_revision: u64,
     pub online_peers: usize,
+    pub relay_enabled: bool,
+    pub max_relay_mbps: u32,
+    pub active_relays: u32,
     pub public_key_hex: String,
 }
 
@@ -395,11 +484,15 @@ pub struct DrainRequest {
 }
 
 async fn healthz_handler(State(state): State<Arc<ServerClusterState>>) -> Json<HealthStatus> {
+    let now = ServerClusterState::now_unix();
     Json(HealthStatus {
         status: "ok",
         node_id: state.node_id.clone(),
         netmap_revision: state.revision.load(Ordering::SeqCst),
         online_peers: state.peers.len(),
+        relay_enabled: state.relay.is_enabled(),
+        max_relay_mbps: state.relay.max_mbps(),
+        active_relays: state.relay.active_relay_count(now),
         public_key_hex: hex::encode(state.root_vk.to_bytes()),
     })
 }
@@ -584,5 +677,115 @@ mod tests {
         assert!(matches!(ready, SignalEnvelope::PeerRelayReady { .. }));
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn owner_id_console_sync_applies_directive_and_gates_dedicated_relay_to_owner_group() {
+        let state = ServerClusterState::new("priv-node-01", vec![]);
+        let relay_public: SocketAddr = "127.0.0.1:21117".parse().unwrap();
+        state.set_public_relay_addr(relay_public);
+
+        // Mock Console `/api/v1/user-servers/enroll-heartbeat` endpoint
+        let mock_console = Router::new().route(
+            "/api/v1/user-servers/enroll-heartbeat",
+            post(
+                |Json(req): Json<console_sync::EnrollServerHeartbeatRequest>| async move {
+                    assert_eq!(req.owner_id, "U-88888888.secret123");
+                    Json(console_sync::ServerConfigDirective {
+                        accepted: true,
+                        server_id: req.server_id,
+                        owner_user_id: "uid-owner".into(),
+                        customer_uid: "U-88888888".into(),
+                        alias: "Home Fiber Relay".into(),
+                        region_id: "cn-east".into(),
+                        relay_enabled: true,
+                        max_relay_mbps: 75,
+                        weight: 300,
+                        status: NodeLifecycle::Online,
+                        allowed_group_hash_hex: "aa".repeat(32),
+                    })
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_addr = listener.local_addr().unwrap();
+        let console_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_console).await;
+        });
+
+        let client = reqwest::Client::new();
+        let dir = console_sync::sync_once_with_console(
+            &client,
+            &state,
+            &console_sync::ConsoleEnrollmentConfig {
+                owner_id: "U-88888888.secret123".into(),
+                console_url: format!("http://{console_addr}"),
+                public_addr: "203.0.113.9:21116".parse().unwrap(),
+                hostname: "fiber-box".into(),
+                alias: Some("Home Fiber Relay".into()),
+                region_id: "cn-east".into(),
+                host_domain: "203.0.113.9".into(),
+                stun_alt_port: 21115,
+                relay_port: 21117,
+                ws_port: 21118,
+            },
+        )
+        .await
+        .expect("sync with console");
+        assert_eq!(dir.max_relay_mbps, 75);
+        assert_eq!(state.relay.max_mbps(), 75);
+        assert_eq!(*state.allowed_group_hash.read(), Some([0xAA; 32]));
+
+        // Verify UDP signaling issues DedicatedBlindRelay grant ONLY for owner's group_hash!
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let s_clone = Arc::clone(&state);
+        let sock_clone = Arc::clone(&srv_sock);
+        let udp_task = tokio::spawn(async move {
+            run_udp_loop(s_clone, sock_clone).await;
+        });
+
+        let ctrl = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 4096];
+
+        // Outsider group_hash -> rejected!
+        ctrl.send_to(
+            &encode_frame(&SignalEnvelope::PeerRelayRequest {
+                session_id: Uuid::new_v4(),
+                target_device_id: "999111222".into(),
+                group_hash: Some([0xBB; 32]),
+            })
+            .unwrap(),
+            srv_addr,
+        )
+        .await
+        .unwrap();
+        let (n1, _) = ctrl.recv_from(&mut buf).await.unwrap();
+        let (outsider_resp, _): (SignalEnvelope, _) = decode_frame(&buf[..n1]).unwrap();
+        assert!(matches!(outsider_resp, SignalEnvelope::Error { .. }));
+
+        // Owner group_hash -> granted dedicated server blind relay on 21117!
+        ctrl.send_to(
+            &encode_frame(&SignalEnvelope::PeerRelayRequest {
+                session_id: Uuid::new_v4(),
+                target_device_id: "999111222".into(),
+                group_hash: Some([0xAA; 32]),
+            })
+            .unwrap(),
+            srv_addr,
+        )
+        .await
+        .unwrap();
+        let (n2, _) = ctrl.recv_from(&mut buf).await.unwrap();
+        let (owner_resp, _): (SignalEnvelope, _) = decode_frame(&buf[..n2]).unwrap();
+        match owner_resp {
+            SignalEnvelope::PeerRelayReady { relay_addr, .. } => {
+                assert_eq!(relay_addr, relay_public);
+            }
+            other => panic!("expected PeerRelayReady, got {other:?}"),
+        }
+
+        udp_task.abort();
+        console_task.abort();
     }
 }

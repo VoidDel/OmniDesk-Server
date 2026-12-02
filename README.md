@@ -6,7 +6,8 @@ Standalone multi-node signaling, dual-port RFC 5780 STUN, cryptographically sign
 
 - **Zero-Upgrade Multi-Node Sync (`SignedNetMap`)**: Signs cluster node lists and monotonic revision numbers with `Ed25519`, broadcasting node additions, weight updates, and graceful `Draining` transitions in real time over HTTP (`/api/v1/netmap`) and WebSocket (`/ws`) without requiring client updates.
 - **Dual-Port RFC 5780 STUN & P2P Signaling**: Exposes primary signaling + STUN (`21116/udp`) alongside an alternate STUN port (`21115/udp`) so clients accurately classify Endpoint-Independent vs. Linear/Random Symmetric NATs before running 5-stage UDP hole punching.
-- **Blind `PeerRelay` Matchmaker**: Assists peers behind strict symmetric NATs by matching trusted same-group (`L1`) or opt-in Endpoint-Independent (`L2`) relay peers and issuing short-lived `Ed25519`-signed `session_tag` splice grants—without ever decrypting or inspecting end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) session payloads.
+- **Dedicated E2EE Blind Relay (`21117/udp`) & `PeerRelay` Matchmaker**: Splices outer `[0x52 | session_tag(16B) | ChaCha20-Poly1305_ciphertext]` frames at line speed—either via matched `L1/L2` client peers or this server's dedicated `21117/udp` blind relay—without ever decrypting or inspecting end-to-end encrypted session payloads.
+- **Zero-Touch Account Auto-Enrollment (`--owner-id`)**: Pass `--owner-id "<CustomerUID>.<Secret>"` and `--console-url "<URL>"` to automatically enroll a private server under your account, distribute its signed `NetMap` metadata to all your logged-in devices, and dynamically pull bandwidth caps (`maxRelayMbps`) and graceful drain directives.
 - **Persistent Root Identity**: Automatically generates or loads `id_ed25519` and `id_ed25519.pub` from `--key-dir` on startup.
 
 ## Repository Layout
@@ -39,6 +40,12 @@ cargo run --release -p omnidesk-server -- \
 
 # Print the generated cluster Ed25519 public key (hex)
 cargo run --release -p omnidesk-server -- --key-dir ./data --print-pubkey
+
+# Auto-enroll a private signaling + E2EE blind relay server under your account
+omnidesk-server \
+  --owner-id "U-83920415.<deploy_secret>" \
+  --console-url "https://console.example.com" \
+  --public-host "203.0.113.10:21116"
 ```
 
 ### Run Multi-Node Cluster with Docker Compose

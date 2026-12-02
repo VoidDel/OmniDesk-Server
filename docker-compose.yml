@@ -9,12 +9,14 @@ services:
       OMNIDESK_HOST_DOMAIN: alpha.omnidesk.example.com
       OMNIDESK_LISTEN: 0.0.0.0:21116
       OMNIDESK_STUN_ALT: 0.0.0.0:21115
+      OMNIDESK_RELAY_LISTEN: 0.0.0.0:21117
       OMNIDESK_HTTP_WS: 0.0.0.0:21118
     volumes:
       - omnidesk-keys:/var/lib/omnidesk
     ports:
       - "21115:21115/udp"
       - "21116:21116/udp"
+      - "21117:21117/udp"
       - "21118:21118/tcp"
     restart: unless-stopped
 

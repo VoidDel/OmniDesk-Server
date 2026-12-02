@@ -15,7 +15,7 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/omnidesk-server /usr/local/bin/omnidesk-server
 VOLUME ["/var/lib/omnidesk"]
 
-EXPOSE 21115/udp 21116/udp 21118/tcp
+EXPOSE 21115/udp 21116/udp 21117/udp 21118/tcp
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD curl -fsS http://127.0.0.1:21118/healthz || exit 1
 
