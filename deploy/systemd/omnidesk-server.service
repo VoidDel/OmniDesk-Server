@@ -1,0 +1,17 @@
+[Unit]
+Description=OmniDesk Multi-Node Signaling, Dual-Port STUN, and NetMap Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=omnidesk
+Group=omnidesk
+WorkingDirectory=/var/lib/omnidesk
+ExecStart=/usr/local/bin/omnidesk-server --key-dir=/var/lib/omnidesk --listen=0.0.0.0:21116 --stun-alt=0.0.0.0:21115 --http-ws=0.0.0.0:21118
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target/
+**/target/
+*.pdb
+
+# Local runtime key material & data
+/data/
+id_ed25519
+*.key
+.env
+.env.local
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.openidea/
+*.swp
