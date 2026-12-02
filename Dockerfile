@@ -15,12 +15,12 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/omnidesk-server /usr/local/bin/omnidesk-server
 VOLUME ["/var/lib/omnidesk"]
 
-ENV OMNIDESK_LISTEN=0.0.0.0:21116 \
-    OMNIDESK_HTTP_WS=0.0.0.0:21116 \
+ENV OMNIDESK_LISTEN=0.0.0.0:36580 \
+    OMNIDESK_HTTP_WS=0.0.0.0:36580 \
     OMNIDESK_FIXED_PORT=true
 
-EXPOSE 21116/udp 21116/tcp
+EXPOSE 36580/udp 36580/tcp
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:21116/healthz || exit 1
+  CMD curl -fsS http://127.0.0.1:36580/healthz || exit 1
 
 ENTRYPOINT ["/usr/local/bin/omnidesk-server", "--key-dir=/var/lib/omnidesk"]

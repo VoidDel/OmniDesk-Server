@@ -1,5 +1,5 @@
 //! Multi-node signaling, dual-port RFC 5780 STUN, dynamic Ed25519 `NetMap` coordinator,
-//! dedicated E2EE blind UDP relay (`21117/udp`), and Syncthing-style `PeerRelay` matchmaker server.
+//! dedicated E2EE blind UDP relay (`36580/udp` single-port mux), and Syncthing-style `PeerRelay` matchmaker server.
 
 pub mod console_sync;
 pub mod endpoint;
@@ -40,9 +40,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const DEFAULT_SIGNAL_PORT: u16 = 21116;
-pub const DEFAULT_STUN_ALT_PORT: u16 = 21115;
-pub const DEFAULT_HTTP_WS_PORT: u16 = 21118;
+pub const DEFAULT_SIGNAL_PORT: u16 = 36580;
+pub const DEFAULT_STUN_ALT_PORT: u16 = 36581;
+pub const DEFAULT_HTTP_WS_PORT: u16 = 36583;
 
 /// Loads an existing cluster `Ed25519` root keypair from `key_dir/id_ed25519` (hex-encoded 32-byte seed),
 /// or generates and persists a new keypair (`id_ed25519` + `id_ed25519.pub`) on first boot.
@@ -654,10 +654,10 @@ mod tests {
             node_id: "sig-tokyo".into(),
             region_id: "ap-northeast".into(),
             host_domain: "tyo.omnidesk.org".into(),
-            ipv4_addrs: vec!["127.0.0.1:21116".parse().unwrap()],
+            ipv4_addrs: vec!["127.0.0.1:36580".parse().unwrap()],
             ipv6_addrs: vec![],
-            stun_alt_port: 21115,
-            ws_port: 21118,
+            stun_alt_port: 36581,
+            ws_port: 36583,
             node_pubkey: state.root_vk.to_bytes(),
             status: NodeLifecycle::Online,
             weight: 100,

@@ -113,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Determine bind IP, initial port, and whether dynamic Console port rebind is allowed:
     // - If `--listen` or `--fixed-port` is set (e.g. Docker): use fixed port.
     // - Else if `--owner-id` is set: load saved port from `port_state.json`, or `0` (random OS port) on first boot!
-    // - Else (standalone manual server): default to `0.0.0.0:21116`.
+    // - Else (standalone manual server): default to `0.0.0.0:36580`.
     let port_fixed = cli.fixed_port || cli.listen.is_some();
     let bind_ip = cli
         .listen

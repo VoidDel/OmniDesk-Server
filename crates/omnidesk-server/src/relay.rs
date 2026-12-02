@@ -1,4 +1,4 @@
-//! Dedicated end-to-end encrypted (`E2EE`) blind UDP relay engine (`21117/udp`) for `omnidesk-server`.
+//! Dedicated end-to-end encrypted (`E2EE`) blind UDP relay engine (`36580/udp` unified or `36582/udp` standalone) for `omnidesk-server`.
 //!
 //! Splices outer `[0x52 | session_tag(16B) | ChaCha20-Poly1305_ciphertext]` frames between paired
 //! endpoints at line speed without inspecting or decrypting inner session payloads, while enforcing
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use tokio::net::UdpSocket;
 
-pub const DEFAULT_RELAY_PORT: u16 = 21117;
+pub const DEFAULT_RELAY_PORT: u16 = 36582;
 
 #[derive(Debug, Clone)]
 pub struct RelaySlot {
