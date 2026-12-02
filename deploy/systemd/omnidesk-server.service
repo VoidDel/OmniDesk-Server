@@ -1,5 +1,5 @@
 [Unit]
-Description=OmniDesk Multi-Node Signaling, Dual-Port STUN, and NetMap Server
+Description=OmniDesk Single-Port Multiplexed Signaling, STUN, and Blind Relay Server
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,8 @@ Type=simple
 User=omnidesk
 Group=omnidesk
 WorkingDirectory=/var/lib/omnidesk
-ExecStart=/usr/local/bin/omnidesk-server --key-dir=/var/lib/omnidesk --listen=0.0.0.0:21116 --stun-alt=0.0.0.0:21115 --relay-listen=0.0.0.0:21117 --http-ws=0.0.0.0:21118
+EnvironmentFile=-/etc/default/omnidesk-server
+ExecStart=/usr/local/bin/omnidesk-server --key-dir=/var/lib/omnidesk
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576

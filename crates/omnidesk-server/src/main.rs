@@ -1,22 +1,20 @@
 use clap::Parser;
 use omnidesk_proto::{NodeLifecycle, NodeTelemetry, SignalNodeInfo};
 use omnidesk_server::{
-    DEFAULT_HTTP_WS_PORT, DEFAULT_RELAY_PORT, DEFAULT_SIGNAL_PORT, DEFAULT_STUN_ALT_PORT,
-    ServerClusterState, build_http_router,
+    DEFAULT_SIGNAL_PORT, ServerClusterState,
     console_sync::{ConsoleEnrollmentConfig, spawn_console_sync_loop},
-    load_or_generate_root_keypair,
-    relay::run_blind_relay_loop,
-    run_udp_loop,
+    endpoint::{DynamicEndpointSupervisor, load_persisted_port},
+    load_or_generate_root_keypair, run_udp_loop,
 };
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "omnidesk-server",
-    about = "OmniDesk multi-node signaling, dual-port RFC 5780 STUN, dedicated E2EE blind relay, and signed NetMap server"
+    about = "OmniDesk single-port multiplexed signaling, STUN, E2EE blind relay, and signed NetMap server"
 )]
 struct Cli {
     #[arg(long, env = "OMNIDESK_NODE_ID", default_value = "sig-node-01")]
@@ -31,7 +29,7 @@ struct Cli {
     #[arg(long, env = "OMNIDESK_HOST_DOMAIN", default_value = "localhost")]
     host_domain: String,
 
-    /// Optional public IP or IP:Port advertised to peers and Console (e.g. 203.0.113.10 or 203.0.113.10:21116).
+    /// Optional public IP or IP:Port override (when omitted, Console auto-detects public IP).
     #[arg(long, env = "OMNIDESK_PUBLIC_HOST")]
     public_host: Option<String>,
 
@@ -39,7 +37,7 @@ struct Cli {
     #[arg(long, env = "OMNIDESK_OWNER_ID")]
     owner_id: Option<String>,
 
-    /// Management Console URL for `--owner-id` auto-provisioning and remote configuration sync.
+    /// Management Console URL for `--owner-id` auto-provisioning and dynamic port/policy sync.
     #[arg(long, env = "OMNIDESK_CONSOLE_URL")]
     console_url: Option<String>,
 
@@ -49,33 +47,22 @@ struct Cli {
     #[arg(long, env = "OMNIDESK_ADMIN_TOKEN")]
     admin_token: Option<String>,
 
-    #[arg(
-        long,
-        env = "OMNIDESK_LISTEN",
-        default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_SIGNAL_PORT))
-    )]
-    listen: SocketAddr,
+    /// Explicit unified UDP listen address (Signaling + STUN + Blind Relay).
+    /// When omitted with `--owner-id`, first boot selects a random port (`0.0.0.0:0`) and allows remote Console port rebinding.
+    #[arg(long, env = "OMNIDESK_LISTEN")]
+    listen: Option<SocketAddr>,
 
-    #[arg(
-        long,
-        env = "OMNIDESK_STUN_ALT",
-        default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_STUN_ALT_PORT))
-    )]
-    stun_alt: SocketAddr,
+    /// Optional secondary UDP STUN port for multi-port RFC 5780 NAT classification clusters.
+    #[arg(long, env = "OMNIDESK_STUN_ALT")]
+    stun_alt: Option<SocketAddr>,
 
-    #[arg(
-        long,
-        env = "OMNIDESK_RELAY_LISTEN",
-        default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_RELAY_PORT))
-    )]
-    relay_listen: SocketAddr,
+    /// Optional explicit TCP HTTP/WebSocket listen address (defaults to matching the unified UDP port).
+    #[arg(long, env = "OMNIDESK_HTTP_WS")]
+    http_ws: Option<SocketAddr>,
 
-    #[arg(
-        long,
-        env = "OMNIDESK_HTTP_WS",
-        default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_HTTP_WS_PORT))
-    )]
-    http_ws: SocketAddr,
+    /// Lock port in bridged container environments (prevents remote port hot-rebinding).
+    #[arg(long, env = "OMNIDESK_FIXED_PORT", default_value_t = false)]
+    fixed_port: bool,
 
     /// Print the cluster Ed25519 root public key (hex) and exit.
     #[arg(long)]
@@ -86,17 +73,15 @@ struct Cli {
     check: bool,
 }
 
-fn resolve_public_addr(public_host: Option<&str>, listen: SocketAddr) -> SocketAddr {
-    let Some(raw) = public_host.map(str::trim).filter(|s| !s.is_empty()) else {
-        return listen;
-    };
+fn parse_advertised_ip(public_host: Option<&str>) -> Option<IpAddr> {
+    let raw = public_host?.trim();
+    if raw.is_empty() {
+        return None;
+    }
     if let Ok(sock) = raw.parse::<SocketAddr>() {
-        return sock;
+        return Some(sock.ip());
     }
-    if let Ok(ip) = raw.parse::<IpAddr>() {
-        return SocketAddr::new(ip, listen.port());
-    }
-    listen
+    raw.parse::<IpAddr>().ok()
 }
 
 #[tokio::main]
@@ -106,8 +91,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if cli.check {
         println!(
-            "omnidesk-server configuration valid (udp={}, stun_alt={}, relay={}, http_ws={})",
-            cli.listen, cli.stun_alt, cli.relay_listen, cli.http_ws
+            "omnidesk-server configuration valid (listen={:?}, fixed_port={})",
+            cli.listen, cli.fixed_port
         );
         return Ok(());
     }
@@ -125,8 +110,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.node_id.clone()
     };
 
-    let public_signal_addr = resolve_public_addr(cli.public_host.as_deref(), cli.listen);
-    let public_relay_addr = SocketAddr::new(public_signal_addr.ip(), cli.relay_listen.port());
+    // Determine bind IP, initial port, and whether dynamic Console port rebind is allowed:
+    // - If `--listen` or `--fixed-port` is set (e.g. Docker): use fixed port.
+    // - Else if `--owner-id` is set: load saved port from `port_state.json`, or `0` (random OS port) on first boot!
+    // - Else (standalone manual server): default to `0.0.0.0:21116`.
+    let port_fixed = cli.fixed_port || cli.listen.is_some();
+    let bind_ip = cli
+        .listen
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
+    let initial_udp_port = if let Some(explicit) = cli.listen {
+        explicit.port()
+    } else if cli.owner_id.is_some() {
+        load_persisted_port(&cli.key_dir).unwrap_or(0)
+    } else {
+        DEFAULT_SIGNAL_PORT
+    };
+    let explicit_tcp_port = cli.http_ws.map(|a| a.port());
+    let advertised_ip = parse_advertised_ip(cli.public_host.as_deref())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
     let state = ServerClusterState::with_keypair(
         &effective_node_id,
@@ -135,44 +136,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.admin_token,
         vec![],
     );
-    state.set_public_relay_addr(public_relay_addr);
     state.upsert_node(SignalNodeInfo {
         node_id: effective_node_id.clone(),
         region_id: cli.region.clone(),
         host_domain: cli.host_domain.clone(),
-        ipv4_addrs: if public_signal_addr.is_ipv4() {
-            vec![public_signal_addr]
+        ipv4_addrs: if advertised_ip.is_ipv4() {
+            vec![SocketAddr::new(advertised_ip, initial_udp_port)]
         } else {
             vec![]
         },
-        ipv6_addrs: if public_signal_addr.is_ipv6() {
-            vec![public_signal_addr]
+        ipv6_addrs: if advertised_ip.is_ipv6() {
+            vec![SocketAddr::new(advertised_ip, initial_udp_port)]
         } else {
             vec![]
         },
-        stun_alt_port: cli.stun_alt.port(),
-        ws_port: cli.http_ws.port(),
+        stun_alt_port: initial_udp_port,
+        ws_port: explicit_tcp_port.unwrap_or(initial_udp_port),
         node_pubkey: state.root_vk.to_bytes(),
         status: NodeLifecycle::Online,
         weight: 100,
         telemetry: NodeTelemetry::default(),
     });
 
-    let primary_udp = Arc::new(UdpSocket::bind(cli.listen).await?);
-    let alt_udp = Arc::new(UdpSocket::bind(cli.stun_alt).await?);
-    let relay_udp = Arc::new(UdpSocket::bind(cli.relay_listen).await?);
-    let tcp_listener = TcpListener::bind(cli.http_ws).await?;
+    let endpoint = DynamicEndpointSupervisor::new(bind_ip, port_fixed, Some(cli.key_dir.clone()));
+    let (bound_udp_port, bound_tcp_port) = endpoint
+        .bind_or_rebind(&state, initial_udp_port, explicit_tcp_port)
+        .await?;
+    if !advertised_ip.is_unspecified() {
+        state.set_public_relay_addr(SocketAddr::new(advertised_ip, bound_udp_port));
+    }
+
+    if let Some(alt_addr) = cli.stun_alt {
+        let alt_udp = Arc::new(UdpSocket::bind(alt_addr).await?);
+        let s_alt = Arc::clone(&state);
+        tokio::spawn(async move {
+            run_udp_loop(s_alt, alt_udp).await;
+        });
+    }
 
     tracing::info!(
         node_id = %effective_node_id,
         region = %cli.region,
         pubkey = %pubkey_hex,
-        udp_primary = %cli.listen,
-        udp_stun_alt = %cli.stun_alt,
-        udp_blind_relay = %cli.relay_listen,
-        http_ws = %cli.http_ws,
+        unified_udp_port = bound_udp_port,
+        http_ws_port = bound_tcp_port,
+        port_mode = if port_fixed { "fixed" } else { "dynamic" },
         owner_bound = cli.owner_id.is_some(),
-        "OmniDesk server online"
+        "OmniDesk single-port server online"
     );
 
     if let (Some(owner_id), Some(console_url)) = (cli.owner_id, cli.console_url)
@@ -182,34 +192,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| effective_node_id.clone());
         spawn_console_sync_loop(
             Arc::clone(&state),
+            Arc::clone(&endpoint),
             ConsoleEnrollmentConfig {
                 owner_id,
                 console_url,
-                public_addr: public_signal_addr,
+                advertised_ip,
                 hostname,
                 alias: cli.alias,
                 region_id: cli.region,
                 host_domain: cli.host_domain,
-                stun_alt_port: cli.stun_alt.port(),
-                relay_port: cli.relay_listen.port(),
-                ws_port: cli.http_ws.port(),
             },
         );
     }
 
-    let s1 = Arc::clone(&state);
-    tokio::spawn(async move {
-        run_udp_loop(s1, primary_udp).await;
-    });
-    let s2 = Arc::clone(&state);
-    tokio::spawn(async move {
-        run_udp_loop(s2, alt_udp).await;
-    });
-    let relay_engine = Arc::clone(&state.relay);
-    tokio::spawn(async move {
-        run_blind_relay_loop(relay_engine, relay_udp).await;
-    });
-
-    axum::serve(tcp_listener, build_http_router(state)).await?;
+    // Wait cleanly for Ctrl-C / SIGINT shutdown signal.
+    tokio::signal::ctrl_c().await?;
+    endpoint.shutdown();
     Ok(())
 }

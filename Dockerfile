@@ -1,4 +1,4 @@
-# Multi-stage build for OmniDesk signaling, dual-port RFC 5780 STUN, and signed NetMap server.
+# Multi-stage build for OmniDesk single-port multiplexed server (Signaling + STUN + E2EE Blind Relay + WS).
 FROM rust:1.85-bookworm AS builder
 
 WORKDIR /src
@@ -15,8 +15,12 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/omnidesk-server /usr/local/bin/omnidesk-server
 VOLUME ["/var/lib/omnidesk"]
 
-EXPOSE 21115/udp 21116/udp 21117/udp 21118/tcp
+ENV OMNIDESK_LISTEN=0.0.0.0:21116 \
+    OMNIDESK_HTTP_WS=0.0.0.0:21116 \
+    OMNIDESK_FIXED_PORT=true
+
+EXPOSE 21116/udp 21116/tcp
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:21118/healthz || exit 1
+  CMD curl -fsS http://127.0.0.1:21116/healthz || exit 1
 
 ENTRYPOINT ["/usr/local/bin/omnidesk-server", "--key-dir=/var/lib/omnidesk"]

@@ -2,6 +2,7 @@
 //! dedicated E2EE blind UDP relay (`21117/udp`), and Syncthing-style `PeerRelay` matchmaker server.
 
 pub mod console_sync;
+pub mod endpoint;
 pub mod relay;
 
 pub use relay::DEFAULT_RELAY_PORT;
@@ -141,6 +142,44 @@ impl ServerClusterState {
         *self.public_relay_addr.write() = Some(addr);
     }
 
+    pub fn update_bound_ports(&self, udp_port: u16, tcp_port: u16) {
+        {
+            let mut pub_relay = self.public_relay_addr.write();
+            if let Some(ref mut addr) = *pub_relay {
+                addr.set_port(udp_port);
+            } else {
+                *pub_relay = Some(SocketAddr::from(([127, 0, 0, 1], udp_port)));
+            }
+        }
+        let mut netmap_mutated = false;
+        {
+            let mut list = self.signal_nodes.write();
+            if let Some(node) = list.iter_mut().find(|n| n.node_id == self.node_id) {
+                for a in &mut node.ipv4_addrs {
+                    if a.port() != udp_port {
+                        a.set_port(udp_port);
+                        netmap_mutated = true;
+                    }
+                }
+                for a in &mut node.ipv6_addrs {
+                    if a.port() != udp_port {
+                        a.set_port(udp_port);
+                        netmap_mutated = true;
+                    }
+                }
+                if node.stun_alt_port != udp_port || node.ws_port != tcp_port {
+                    node.stun_alt_port = udp_port;
+                    node.ws_port = tcp_port;
+                    netmap_mutated = true;
+                }
+            }
+        }
+        if netmap_mutated {
+            self.revision.fetch_add(1, Ordering::SeqCst);
+            let _ = self.netmap_tx.send(self.current_signed_netmap());
+        }
+    }
+
     pub fn apply_console_directive(&self, dir: &console_sync::ServerConfigDirective) {
         self.relay.set_enabled(dir.relay_enabled);
         self.relay.set_max_mbps(dir.max_relay_mbps);
@@ -278,8 +317,16 @@ impl ServerClusterState {
         src: SocketAddr,
         raw: &[u8],
     ) -> Result<(), String> {
-        let (env, _): (SignalEnvelope, usize) = decode_frame(raw).map_err(|e| e.to_string())?;
         let now = Self::now_unix();
+        // First-byte single-port demux: `0x52` ('R') = E2EE Blind Relay, `0x4F 0x44` ("OD") = Signal/STUN!
+        if raw.first() == Some(&omnidesk_proto::PEER_RELAY_MAGIC) {
+            if let Some(dst) = self.relay.resolve_forward_target(src, raw, now) {
+                let _ = socket.send_to(raw, dst).await;
+            }
+            return Ok(());
+        }
+
+        let (env, _): (SignalEnvelope, usize) = decode_frame(raw).map_err(|e| e.to_string())?;
 
         match env {
             SignalEnvelope::StunEchoRequest { tx_id, sent_at_us } => {
@@ -680,30 +727,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_id_console_sync_applies_directive_and_gates_dedicated_relay_to_owner_group() {
+    async fn single_port_random_boot_console_hot_rebind_and_multiplexed_blind_relay_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let state = ServerClusterState::new("priv-node-01", vec![]);
-        let relay_public: SocketAddr = "127.0.0.1:21117".parse().unwrap();
-        state.set_public_relay_addr(relay_public);
+        let endpoint = endpoint::DynamicEndpointSupervisor::new(
+            "127.0.0.1".parse().unwrap(),
+            false,
+            Some(dir.path().to_path_buf()),
+        );
 
-        // Mock Console `/api/v1/user-servers/enroll-heartbeat` endpoint
+        // 1. First boot binds random port (`0`) -> OS assigns ephemeral port and saves `port_state.json`!
+        let (initial_udp_port, _) = endpoint
+            .bind_or_rebind(&state, 0, None)
+            .await
+            .expect("random boot bind");
+        assert!(initial_udp_port > 0);
+        assert_eq!(
+            endpoint::load_persisted_port(dir.path()),
+            Some(initial_udp_port)
+        );
+
+        // Reserve and immediately release a distinct free port for Console to instruct hot-rebind!
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_rebind_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let seen_ports = Arc::new(RwLock::new(Vec::<u16>::new()));
+        let seen_clone = Arc::clone(&seen_ports);
         let mock_console = Router::new().route(
             "/api/v1/user-servers/enroll-heartbeat",
             post(
-                |Json(req): Json<console_sync::EnrollServerHeartbeatRequest>| async move {
-                    assert_eq!(req.owner_id, "U-88888888.secret123");
-                    Json(console_sync::ServerConfigDirective {
-                        accepted: true,
-                        server_id: req.server_id,
-                        owner_user_id: "uid-owner".into(),
-                        customer_uid: "U-88888888".into(),
-                        alias: "Home Fiber Relay".into(),
-                        region_id: "cn-east".into(),
-                        relay_enabled: true,
-                        max_relay_mbps: 75,
-                        weight: 300,
-                        status: NodeLifecycle::Online,
-                        allowed_group_hash_hex: "aa".repeat(32),
-                    })
+                move |Json(req): Json<console_sync::EnrollServerHeartbeatRequest>| {
+                    let seen_inner = Arc::clone(&seen_clone);
+                    async move {
+                        let reported: SocketAddr = req.public_addr.parse().unwrap();
+                        seen_inner.write().push(reported.port());
+                        Json(console_sync::ServerConfigDirective {
+                            accepted: true,
+                            server_id: req.server_id,
+                            owner_user_id: "uid-owner".into(),
+                            customer_uid: "U-88888888".into(),
+                            alias: "Single-Port Fiber Relay".into(),
+                            region_id: "cn-east".into(),
+                            preferred_port: Some(target_rebind_port),
+                            relay_enabled: true,
+                            max_relay_mbps: 75,
+                            weight: 300,
+                            status: NodeLifecycle::Online,
+                            allowed_group_hash_hex: "aa".repeat(32),
+                        })
+                    }
                 },
             ),
         );
@@ -713,79 +786,103 @@ mod tests {
             let _ = axum::serve(listener, mock_console).await;
         });
 
+        // 2. Sync with Console -> reports `initial_udp_port`, receives `preferredPort`, hot-rebinds to `target_rebind_port`, and reports new port!
         let client = reqwest::Client::new();
-        let dir = console_sync::sync_once_with_console(
+        let dir_res = console_sync::sync_once_with_console(
             &client,
             &state,
+            &endpoint,
             &console_sync::ConsoleEnrollmentConfig {
                 owner_id: "U-88888888.secret123".into(),
                 console_url: format!("http://{console_addr}"),
-                public_addr: "203.0.113.9:21116".parse().unwrap(),
+                advertised_ip: "127.0.0.1".parse().unwrap(),
                 hostname: "fiber-box".into(),
-                alias: Some("Home Fiber Relay".into()),
+                alias: Some("Single-Port Fiber Relay".into()),
                 region_id: "cn-east".into(),
-                host_domain: "203.0.113.9".into(),
-                stun_alt_port: 21115,
-                relay_port: 21117,
-                ws_port: 21118,
+                host_domain: "localhost".into(),
             },
         )
         .await
         .expect("sync with console");
-        assert_eq!(dir.max_relay_mbps, 75);
-        assert_eq!(state.relay.max_mbps(), 75);
-        assert_eq!(*state.allowed_group_hash.read(), Some([0xAA; 32]));
+        assert_eq!(dir_res.max_relay_mbps, 75);
+        assert_eq!(endpoint.active_udp_port(), target_rebind_port);
+        assert_eq!(
+            endpoint::load_persisted_port(dir.path()),
+            Some(target_rebind_port)
+        );
+        assert_eq!(
+            *seen_ports.read(),
+            vec![initial_udp_port, target_rebind_port]
+        );
 
-        // Verify UDP signaling issues DedicatedBlindRelay grant ONLY for owner's group_hash!
-        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let srv_addr = srv_sock.local_addr().unwrap();
-        let s_clone = Arc::clone(&state);
-        let sock_clone = Arc::clone(&srv_sock);
-        let udp_task = tokio::spawn(async move {
-            run_udp_loop(s_clone, sock_clone).await;
-        });
-
-        let ctrl = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 3. Verify BOTH Signaling (`0x4F 0x44`) AND E2EE Blind Relay (`0x52`) work over the SINGLE rebound UDP port!
+        let rebound_addr = SocketAddr::from(([127, 0, 0, 1], target_rebind_port));
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = [0u8; 4096];
 
         // Outsider group_hash -> rejected!
-        ctrl.send_to(
-            &encode_frame(&SignalEnvelope::PeerRelayRequest {
-                session_id: Uuid::new_v4(),
-                target_device_id: "999111222".into(),
-                group_hash: Some([0xBB; 32]),
-            })
-            .unwrap(),
-            srv_addr,
-        )
-        .await
-        .unwrap();
-        let (n1, _) = ctrl.recv_from(&mut buf).await.unwrap();
+        peer_a
+            .send_to(
+                &encode_frame(&SignalEnvelope::PeerRelayRequest {
+                    session_id: Uuid::new_v4(),
+                    target_device_id: "999111222".into(),
+                    group_hash: Some([0xBB; 32]),
+                })
+                .unwrap(),
+                rebound_addr,
+            )
+            .await
+            .unwrap();
+        let (n1, _) = peer_a.recv_from(&mut buf).await.unwrap();
         let (outsider_resp, _): (SignalEnvelope, _) = decode_frame(&buf[..n1]).unwrap();
         assert!(matches!(outsider_resp, SignalEnvelope::Error { .. }));
 
-        // Owner group_hash -> granted dedicated server blind relay on 21117!
-        ctrl.send_to(
-            &encode_frame(&SignalEnvelope::PeerRelayRequest {
-                session_id: Uuid::new_v4(),
-                target_device_id: "999111222".into(),
-                group_hash: Some([0xAA; 32]),
-            })
-            .unwrap(),
-            srv_addr,
-        )
-        .await
-        .unwrap();
-        let (n2, _) = ctrl.recv_from(&mut buf).await.unwrap();
+        // Owner group_hash -> granted single-port relay on `rebound_addr`!
+        peer_a
+            .send_to(
+                &encode_frame(&SignalEnvelope::PeerRelayRequest {
+                    session_id: Uuid::new_v4(),
+                    target_device_id: "999111222".into(),
+                    group_hash: Some([0xAA; 32]),
+                })
+                .unwrap(),
+                rebound_addr,
+            )
+            .await
+            .unwrap();
+        let (n2, _) = peer_a.recv_from(&mut buf).await.unwrap();
         let (owner_resp, _): (SignalEnvelope, _) = decode_frame(&buf[..n2]).unwrap();
-        match owner_resp {
-            SignalEnvelope::PeerRelayReady { relay_addr, .. } => {
-                assert_eq!(relay_addr, relay_public);
+        let session_tag = match owner_resp {
+            SignalEnvelope::PeerRelayReady {
+                relay_addr,
+                session_tag,
+                ..
+            } => {
+                assert_eq!(relay_addr, rebound_addr);
+                session_tag
             }
             other => panic!("expected PeerRelayReady, got {other:?}"),
-        }
+        };
 
-        udp_task.abort();
+        // Splice E2EE `0x52` packets through the exact same single UDP port `rebound_addr`!
+        let hello_a = omnidesk_proto::encode_blind_relay_packet(&session_tag, b"leg-a-ready");
+        peer_a.send_to(&hello_a, rebound_addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        let e2ee_b =
+            omnidesk_proto::encode_blind_relay_packet(&session_tag, b"single-port-e2ee-video");
+        peer_b.send_to(&e2ee_b, rebound_addr).await.unwrap();
+        let (n3, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peer_a.recv_from(&mut buf),
+        )
+        .await
+        .expect("relay splice timeout")
+        .expect("recv");
+        assert_eq!(&buf[..n3], e2ee_b.as_ref());
+
+        endpoint.shutdown();
         console_task.abort();
     }
 }

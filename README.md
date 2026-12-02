@@ -1,14 +1,15 @@
 # OmniDesk Server
 
-Standalone multi-node signaling, dual-port RFC 5780 STUN, cryptographically signed `NetMap` topology coordinator, and blind `PeerRelay` matchmaker server for [**OmniDesk**](https://github.com/VoidDel/OmniDesk).
+Single-port multiplexed signaling, STUN, `ChaCha20-Poly1305` end-to-end encrypted (`E2EE`) blind relay, and cryptographically signed `NetMap` topology server for [**OmniDesk**](https://github.com/VoidDel/OmniDesk).
 
 ## Key Capabilities
 
-- **Zero-Upgrade Multi-Node Sync (`SignedNetMap`)**: Signs cluster node lists and monotonic revision numbers with `Ed25519`, broadcasting node additions, weight updates, and graceful `Draining` transitions in real time over HTTP (`/api/v1/netmap`) and WebSocket (`/ws`) without requiring client updates.
-- **Dual-Port RFC 5780 STUN & P2P Signaling**: Exposes primary signaling + STUN (`21116/udp`) alongside an alternate STUN port (`21115/udp`) so clients accurately classify Endpoint-Independent vs. Linear/Random Symmetric NATs before running 5-stage UDP hole punching.
-- **Dedicated E2EE Blind Relay (`21117/udp`) & `PeerRelay` Matchmaker**: Splices outer `[0x52 | session_tag(16B) | ChaCha20-Poly1305_ciphertext]` frames at line speed—either via matched `L1/L2` client peers or this server's dedicated `21117/udp` blind relay—without ever decrypting or inspecting end-to-end encrypted session payloads.
-- **Zero-Touch Account Auto-Enrollment (`--owner-id`)**: Pass `--owner-id "<CustomerUID>.<Secret>"` and `--console-url "<URL>"` to automatically enroll a private server under your account, distribute its signed `NetMap` metadata to all your logged-in devices, and dynamically pull bandwidth caps (`maxRelayMbps`) and graceful drain directives.
-- **Persistent Root Identity**: Automatically generates or loads `id_ed25519` and `id_ed25519.pub` from `--key-dir` on startup.
+- **Single-Port Wire Multiplexing**: Demultiplexes signaling + STUN (`0x4F 0x44` `"OD"` magic) and E2EE blind relay datagrams (`0x52` `'R'` magic) on a **single UDP socket**, with HTTP `/healthz` and WebSocket `/ws` sharing the exact same port number over TCP.
+- **Zero-Config Random Boot Port & Remote Console Port Control**:
+  - **Native / Systemd / Host-Network**: When started with `--owner-id`, the first boot automatically binds an OS-assigned conflict-free random port (`0.0.0.0:0`), persists it to `port_state.json`, reports its endpoint to the management console, and supports **zero-downtime remote port hot-rebinding** whenever you assign a preferred port in the console or desktop client.
+  - **Bridged Docker**: Pre-maps only **one port (`21116/udp` + `21116/tcp`)** via `OMNIDESK_FIXED_PORT=true`.
+- **Zero-Upgrade Multi-Node Sync (`SignedNetMap`)**: Signs cluster node lists and monotonic revision numbers with `Ed25519`, broadcasting node additions, port updates, weight changes, and graceful `Draining` transitions in real time without client upgrades.
+- **Blind `PeerRelay` & Dedicated Relay**: Splices outer `[0x52 | session_tag(16B) | ciphertext]` packets at line speed without ever decrypting or inspecting inner session payloads.
 
 ## Repository Layout
 
@@ -17,53 +18,48 @@ omnidesk-server/
 ├─ crates/
 │  ├─ omnidesk-proto/       # Shared wire framing, SignedNetMap & SignalEnvelope definitions
 │  ├─ omnidesk-crypto/      # Ed25519 root CA, NetMap & PeerRelay grant signing/verification
-│  └─ omnidesk-server/      # UDP signaling/STUN engine + Axum HTTP/WebSocket coordinator
+│  └─ omnidesk-server/      # Single-port UDP mux, dynamic hot-rebind supervisor & Axum WS coordinator
 ├─ deploy/
-│  └─ systemd/              # Linux systemd service unit
-├─ Dockerfile               # Multi-stage minimal Bookworm container image
+│  └─ systemd/              # Linux systemd service unit (dynamic port ready)
+├─ Dockerfile               # Multi-stage Bookworm container image (single port 21116)
 └─ docker-compose.yml       # Multi-region cluster deployment template
 ```
 
 ## Quick Start
 
-### Run with Cargo
+### 1. Account-Bound Private Server (Zero Port / IP Flags)
 
 ```bash
-# Build and launch a standalone node
+# First boot picks a random conflict-free port, auto-detects public IP, and reports to Console.
+# You can view or hot-switch its port anytime from the Web Console or Desktop Client!
+omnidesk-server \
+  --owner-id "U-83920415.<deploy_secret>" \
+  --console-url "https://console.example.com"
+```
+
+### 2. Docker Deployment (Single Pre-Defined Port `21116`)
+
+```bash
+docker run -d --name omnidesk-server --restart unless-stopped \
+  -p 21116:21116/udp -p 21116:21116/tcp \
+  -v omnidesk-data:/var/lib/omnidesk \
+  ghcr.io/voiddel/omnidesk-server:latest \
+  --owner-id "U-83920415.<deploy_secret>" \
+  --console-url "https://console.example.com"
+```
+
+### 3. Standalone / Cluster Mode
+
+```bash
 cargo run --release -p omnidesk-server -- \
   --node-id sig-node-01 \
   --region ap-east \
   --key-dir ./data \
-  --listen 0.0.0.0:21116 \
-  --stun-alt 0.0.0.0:21115 \
-  --http-ws 0.0.0.0:21118
+  --listen 0.0.0.0:21116
 
 # Print the generated cluster Ed25519 public key (hex)
 cargo run --release -p omnidesk-server -- --key-dir ./data --print-pubkey
-
-# Auto-enroll a private signaling + E2EE blind relay server under your account
-omnidesk-server \
-  --owner-id "U-83920415.<deploy_secret>" \
-  --console-url "https://console.example.com" \
-  --public-host "203.0.113.10:21116"
 ```
-
-### Run Multi-Node Cluster with Docker Compose
-
-```bash
-docker compose up -d --build
-curl -s http://127.0.0.1:21118/healthz
-```
-
-### Dynamic Cluster Node Management API
-
-When `--admin-token <SECRET>` (or `OMNIDESK_ADMIN_TOKEN`) is set, administrative endpoints require `Authorization: Bearer <SECRET>`:
-
-- `GET /healthz` — Node readiness, active peer count, current `NetMap` revision, and root public key.
-- `GET /api/v1/netmap` — Latest `Ed25519`-signed `SignedNetMap` snapshot.
-- `POST /api/v1/nodes/upsert` — Register or update a signaling node and broadcast live `NetMapPush` to connected clients.
-- `POST /api/v1/nodes/drain` — Mark a node `draining` or `offline` for zero-downtime maintenance.
-- `GET /ws` — WebSocket live stream for `NetMapPush` and browser signaling.
 
 ## License
 

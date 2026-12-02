@@ -8,16 +8,13 @@ services:
       OMNIDESK_REGION: ap-east
       OMNIDESK_HOST_DOMAIN: alpha.omnidesk.example.com
       OMNIDESK_LISTEN: 0.0.0.0:21116
-      OMNIDESK_STUN_ALT: 0.0.0.0:21115
-      OMNIDESK_RELAY_LISTEN: 0.0.0.0:21117
-      OMNIDESK_HTTP_WS: 0.0.0.0:21118
+      OMNIDESK_HTTP_WS: 0.0.0.0:21116
+      OMNIDESK_FIXED_PORT: "true"
     volumes:
       - omnidesk-keys:/var/lib/omnidesk
     ports:
-      - "21115:21115/udp"
       - "21116:21116/udp"
-      - "21117:21117/udp"
-      - "21118:21118/tcp"
+      - "21116:21116/tcp"
     restart: unless-stopped
 
   sig-node-beta:
@@ -29,14 +26,13 @@ services:
       OMNIDESK_REGION: eu-central
       OMNIDESK_HOST_DOMAIN: beta.omnidesk.example.com
       OMNIDESK_LISTEN: 0.0.0.0:22116
-      OMNIDESK_STUN_ALT: 0.0.0.0:22115
-      OMNIDESK_HTTP_WS: 0.0.0.0:22118
+      OMNIDESK_HTTP_WS: 0.0.0.0:22116
+      OMNIDESK_FIXED_PORT: "true"
     volumes:
       - omnidesk-keys:/var/lib/omnidesk
     ports:
-      - "22115:22115/udp"
       - "22116:22116/udp"
-      - "22118:22118/tcp"
+      - "22116:22116/tcp"
     restart: unless-stopped
 
 volumes:
