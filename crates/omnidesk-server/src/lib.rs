@@ -21,6 +21,7 @@ use dashmap::DashMap;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use omnidesk_crypto::{
     generate_identity_keypair, issue_host_certificate, sign_netmap, sign_peer_relay_grant,
+    verify_connect_intent, verify_register_pop,
 };
 use omnidesk_proto::{
     HostCertificateWire, NatMappingKind, NatProfile, NetMapPayload, NodeLifecycle, NodeTelemetry,
@@ -342,11 +343,29 @@ impl ServerClusterState {
             SignalEnvelope::RegisterPeer {
                 device_id,
                 identity_pubkey,
+                issued_at_unix,
+                pop_signature,
                 mut nat_profile,
                 peer_relay_assist,
                 max_relay_kbps,
                 group_hash,
             } => {
+                if let Err(err) = verify_register_pop(
+                    &device_id,
+                    &identity_pubkey,
+                    issued_at_unix,
+                    &pop_signature,
+                    now,
+                ) {
+                    let resp = SignalEnvelope::Error {
+                        code: "INVALID_POP".into(),
+                        message: format!("RegisterPeer proof-of-possession rejected: {err}"),
+                    };
+                    if let Ok(bytes) = encode_frame(&resp) {
+                        let _ = socket.send_to(&bytes, src).await;
+                    }
+                    return Ok(());
+                }
                 if nat_profile.public_v4.is_none() && src.is_ipv4() {
                     nat_profile.public_v4 = Some(src);
                 }
@@ -376,11 +395,29 @@ impl ServerClusterState {
             SignalEnvelope::ConnectIntent {
                 session_id,
                 from_device_id,
+                from_pubkey,
+                intent_signature,
                 target_device_id,
                 mode,
                 controller_profile,
                 ..
             } => {
+                if let Err(err) = verify_connect_intent(
+                    session_id,
+                    &from_device_id,
+                    &from_pubkey,
+                    &target_device_id,
+                    &intent_signature,
+                ) {
+                    let resp = SignalEnvelope::Error {
+                        code: "INVALID_INTENT_SIG".into(),
+                        message: format!("ConnectIntent signature rejected: {err}"),
+                    };
+                    if let Ok(bytes) = encode_frame(&resp) {
+                        let _ = socket.send_to(&bytes, src).await;
+                    }
+                    return Ok(());
+                }
                 if let Some(target) = self.peers.get(&target_device_id) {
                     let wake = SignalEnvelope::WakeAndPunch {
                         session_id,
@@ -412,10 +449,13 @@ impl ServerClusterState {
             }
             SignalEnvelope::PeerRelayRequest {
                 session_id,
+                requester_device_id,
                 target_device_id,
                 group_hash,
             } => {
-                if let Some(helper) = self.select_peer_relay("", &target_device_id, group_hash) {
+                if let Some(helper) =
+                    self.select_peer_relay(&requester_device_id, &target_device_id, group_hash)
+                {
                     let mut session_tag = [0u8; 16];
                     OsRng.fill_bytes(&mut session_tag);
                     let grant = sign_peer_relay_grant(
@@ -687,10 +727,13 @@ mod tests {
         });
 
         let helper_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (_, helper_vk) = generate_identity_keypair();
+        let (helper_sk, helper_vk) = generate_identity_keypair();
+        let helper_id = omnidesk_crypto::derive_device_id(&helper_vk.to_bytes());
         let reg_helper = SignalEnvelope::RegisterPeer {
-            device_id: "777000111".into(),
+            device_id: helper_id.clone(),
             identity_pubkey: helper_vk.to_bytes(),
+            issued_at_unix: now,
+            pop_signature: omnidesk_crypto::sign_register_pop(&helper_sk, &helper_id, now),
             nat_profile: NatProfile {
                 mapping: NatMappingKind::EndpointIndependent,
                 ..Default::default()
@@ -712,6 +755,7 @@ mod tests {
         let ctrl_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let req_relay = SignalEnvelope::PeerRelayRequest {
             session_id: Uuid::new_v4(),
+            requester_device_id: "111000222".into(),
             target_device_id: "888000222".into(),
             group_hash: Some([0x55; 32]),
         };
@@ -826,6 +870,7 @@ mod tests {
             .send_to(
                 &encode_frame(&SignalEnvelope::PeerRelayRequest {
                     session_id: Uuid::new_v4(),
+                    requester_device_id: "111222333".into(),
                     target_device_id: "999111222".into(),
                     group_hash: Some([0xBB; 32]),
                 })
@@ -843,6 +888,7 @@ mod tests {
             .send_to(
                 &encode_frame(&SignalEnvelope::PeerRelayRequest {
                     session_id: Uuid::new_v4(),
+                    requester_device_id: "111222333".into(),
                     target_device_id: "999111222".into(),
                     group_hash: Some([0xAA; 32]),
                 })

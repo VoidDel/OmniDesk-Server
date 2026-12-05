@@ -196,6 +196,8 @@ pub enum SignalEnvelope {
     RegisterPeer {
         device_id: String,
         identity_pubkey: [u8; 32],
+        issued_at_unix: i64,
+        pop_signature: Vec<u8>,
         nat_profile: NatProfile,
         peer_relay_assist: bool,
         max_relay_kbps: u32,
@@ -219,6 +221,8 @@ pub enum SignalEnvelope {
     ConnectIntent {
         session_id: Uuid,
         from_device_id: String,
+        from_pubkey: [u8; 32],
+        intent_signature: Vec<u8>,
         target_device_id: String,
         mode: ConnectionMode,
         controller_profile: NatProfile,
@@ -238,6 +242,7 @@ pub enum SignalEnvelope {
     },
     PeerRelayRequest {
         session_id: Uuid,
+        requester_device_id: String,
         target_device_id: String,
         group_hash: Option<[u8; 32]>,
     },
@@ -276,7 +281,7 @@ pub enum DiscoPacket {
     },
 }
 
-/// Root-signed attestation binding `device_id` to persistent `Ed25519` public key.
+/// Root-signed (or self-signed for LAN TOFU) attestation binding `device_id` to persistent `Ed25519` public key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCertificateWire {
     pub device_id: String,
@@ -334,6 +339,16 @@ pub enum MouseButtonWire {
     Forward,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirEntryWire {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
 /// End-to-end encrypted peer session messages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SessionMessage {
@@ -346,7 +361,9 @@ pub enum SessionMessage {
     },
     ClientKeyExchange {
         client_device_id: String,
+        client_identity_pk: [u8; 32],
         client_ephemeral_pk: [u8; 32],
+        client_signature: Vec<u8>,
     },
     AuthChallenge {
         salt: [u8; 16],
@@ -420,6 +437,9 @@ pub enum SessionMessage {
         delta_x: i32,
         delta_y: i32,
     },
+    SelectDisplay {
+        display_id: u32,
+    },
     PrivacyModeToggle {
         enable: bool,
     },
@@ -433,12 +453,53 @@ pub enum SessionMessage {
         text: String,
         sent_at_ms: i64,
     },
+    ClipboardText {
+        text: String,
+    },
+    DirectoryListRequest {
+        request_id: u64,
+        path: Option<String>,
+    },
+    DirectoryListResponse {
+        request_id: u64,
+        current_path: String,
+        entries: Vec<RemoteDirEntryWire>,
+        error: Option<String>,
+    },
+    FileDownloadRequest {
+        request_id: u64,
+        remote_path: String,
+    },
+    FileTransferOffer {
+        transfer_id: String,
+        relative_path: String,
+        total_bytes: u64,
+        chunk_size: u32,
+        total_chunks: u32,
+        mtime_unix: i64,
+        file_blake3_hex: String,
+        compressed: bool,
+    },
+    FileTransferChunk {
+        transfer_id: String,
+        chunk_index: u32,
+        uncompressed_len: u32,
+        chunk_blake3: [u8; 32],
+        compressed: bool,
+        payload: Vec<u8>,
+    },
+    FileTransferComplete {
+        transfer_id: String,
+        success: bool,
+        message: Option<String>,
+    },
     WhiteboardStroke {
         stroke_id: u64,
         color_rgba: u32,
         points_norm: Vec<(f32, f32)>,
         clear_all: bool,
     },
+    SessionClose,
 }
 
 #[cfg(test)]
