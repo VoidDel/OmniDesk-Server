@@ -126,7 +126,7 @@ jobs:
                 ...classifyAsset(a.name),
                 name: a.name,
                 size: formatSize(a.size),
-                url: a.browser_download_url,
+                url: `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(a.name)}`,
               }))
               .sort((a, b) =>
                 a.platformOrder - b.platformOrder ||
@@ -143,12 +143,12 @@ jobs:
             let curatedNotes = '';
             const notesPath = path.join(process.cwd(), 'RELEASE_NOTES.md');
             if (fs.existsSync(notesPath)) {
-              const raw = fs.readFileSync(notesPath, 'utf8');
-              const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              const regex = new RegExp(`^##\\s+${escapedTag}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$)`, 'm');
-              const match = raw.match(regex);
-              if (match && match[1]) {
-                curatedNotes = match[1].trim();
+              const raw = fs.readFileSync(notesPath, 'utf8').replace(/\r\n/g, '\n');
+              const sections = raw.split(/\n(?=##\s+)/);
+              const headingPrefix = `## ${tag}`;
+              const found = sections.find((s) => s.startsWith(headingPrefix + '\n') || s.trim() === headingPrefix || s.startsWith(headingPrefix + ' '));
+              if (found) {
+                curatedNotes = found.replace(/^##\s+[^\n]*\n?/, '').trim();
               }
             }
 
