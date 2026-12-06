@@ -539,6 +539,58 @@ pub enum SessionMessage {
         enabled: bool,
         bitrate_kbps: u32,
     },
+    PtyOpen {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    },
+    PtyOpened {
+        terminal_id: String,
+        shell: String,
+        error: Option<String>,
+    },
+    PtyInput {
+        terminal_id: String,
+        data: Vec<u8>,
+    },
+    PtyRead {
+        terminal_id: String,
+        cursor: u64,
+    },
+    PtyOutput {
+        terminal_id: String,
+        data: Vec<u8>,
+        next_cursor: u64,
+        active: bool,
+    },
+    PtyResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    PtyClose {
+        terminal_id: String,
+    },
+    TunnelOpenHost {
+        channel_id: u32,
+        target_host: String,
+        target_port: u16,
+        initial_credits: u32,
+    },
+    TunnelOpenAck {
+        channel_id: u32,
+        accepted: bool,
+        error: Option<String>,
+    },
+    BulkPlaneBind {
+        bulk_token: [u8; 16],
+        client_bulk_addr: Option<SocketAddr>,
+    },
+    BulkPlaneReady {
+        bulk_token: [u8; 16],
+        host_bulk_addr: SocketAddr,
+    },
     SessionClose,
 }
 
