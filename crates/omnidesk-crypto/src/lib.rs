@@ -15,8 +15,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use omnidesk_proto::{
-    HostCertificateWire, NetMapPayload, PeerRelayGrantPayload, SessionMessage, SignedNetMap,
-    SignedPeerRelayGrant,
+    HostCertificateWire, NetMapPayload, PeerRelayGrantPayload, RelayTicketClaims, SessionMessage,
+    SignedNetMap, SignedPeerRelayGrant, SignedRelayTicket,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -810,6 +810,42 @@ pub fn open_vault_blob(master_password: &str, blob: &[u8]) -> Result<Vec<u8>, Cr
     cipher
         .decrypt(nonce.into(), &blob[28..])
         .map_err(|_| CryptoError::AeadFailure)
+}
+
+/// Signs a short-lived VIP `RelayTicketClaims` payload with the Control Plane Ed25519 root key.
+pub fn sign_relay_ticket(
+    root_sk: &SigningKey,
+    claims: RelayTicketClaims,
+) -> Result<SignedRelayTicket, CryptoError> {
+    let encoded =
+        bincode::serialize(&claims).map_err(|e| CryptoError::Serialization(e.to_string()))?;
+    let mut msg = Vec::with_capacity(24 + encoded.len());
+    msg.extend_from_slice(b"OMNIDESK_RELAY_TICKET_V1:");
+    msg.extend_from_slice(&encoded);
+    let sig = root_sk.sign(&msg);
+    Ok(SignedRelayTicket {
+        claims,
+        signature: sig.to_bytes().to_vec(),
+    })
+}
+
+/// Verifies an edge VIP `SignedRelayTicket` in memory (`< 10 us`) and checks expiration.
+pub fn verify_relay_ticket(
+    root_vk: &VerifyingKey,
+    ticket: &SignedRelayTicket,
+    now_unix: i64,
+) -> Result<(), CryptoError> {
+    if ticket.claims.expires_at_unix < now_unix {
+        return Err(CryptoError::BadSignature);
+    }
+    let encoded = bincode::serialize(&ticket.claims).map_err(|_| CryptoError::BadSignature)?;
+    let mut msg = Vec::with_capacity(24 + encoded.len());
+    msg.extend_from_slice(b"OMNIDESK_RELAY_TICKET_V1:");
+    msg.extend_from_slice(&encoded);
+    let sig = Signature::from_slice(&ticket.signature).map_err(|_| CryptoError::BadSignature)?;
+    root_vk
+        .verify(&msg, &sig)
+        .map_err(|_| CryptoError::BadSignature)
 }
 
 #[cfg(test)]

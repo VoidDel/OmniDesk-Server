@@ -594,6 +594,27 @@ pub enum SessionMessage {
     SessionClose,
 }
 
+/// Short-lived VIP relay admission ticket claims issued by the Control Plane (`doc/03 §4.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTicketClaims {
+    pub ticket_id: Uuid,
+    pub user_id: String,
+    pub tier: String,
+    pub session_tag: [u8; 16],
+    pub max_rate_kbps: u32,
+    pub max_bytes: u64,
+    pub expires_at_unix: i64,
+}
+
+/// Ed25519-signed VIP relay ticket verified in memory (`< 10 us`) by edge `omnidesk-server` relays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedRelayTicket {
+    pub claims: RelayTicketClaims,
+    pub signature: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

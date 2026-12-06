@@ -5,7 +5,9 @@
 //! dynamic remote configuration (`relay_enabled` and `max_relay_mbps` rate cap).
 
 use dashmap::DashMap;
-use omnidesk_proto::decode_blind_relay_packet;
+use ed25519_dalek::VerifyingKey;
+use omnidesk_crypto::verify_relay_ticket;
+use omnidesk_proto::{SignedRelayTicket, decode_blind_relay_packet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -20,6 +22,10 @@ pub struct RelaySlot {
     pub expires_at_unix: i64,
     pub bytes_forwarded: u64,
     pub last_packet_unix: i64,
+    pub max_rate_kbps: Option<u32>,
+    pub max_bytes: Option<u64>,
+    pub slot_window_sec: i64,
+    pub slot_window_bytes: u64,
 }
 
 pub struct DedicatedBlindRelay {
@@ -75,8 +81,40 @@ impl DedicatedBlindRelay {
                 expires_at_unix,
                 bytes_forwarded: 0,
                 last_packet_unix: now_unix,
+                max_rate_kbps: None,
+                max_bytes: None,
+                slot_window_sec: now_unix,
+                slot_window_bytes: 0,
             },
         );
+    }
+
+    /// Verifies a Control-Plane Ed25519 `SignedRelayTicket` in memory (`< 10 us`) and allocates a
+    /// rate-limited & quota-capped VIP blind relay slot (`doc/03 §4.2`).
+    pub fn allocate_vip_ticket_slot(
+        &self,
+        ticket: &SignedRelayTicket,
+        root_vk: &VerifyingKey,
+        now_unix: i64,
+    ) -> Result<[u8; 16], String> {
+        verify_relay_ticket(root_vk, ticket, now_unix)
+            .map_err(|e| format!("VIP relay ticket rejected: {e}"))?;
+        let tag = ticket.claims.session_tag;
+        self.slots.insert(
+            tag,
+            RelaySlot {
+                leg_a: None,
+                leg_b: None,
+                expires_at_unix: ticket.claims.expires_at_unix,
+                bytes_forwarded: 0,
+                last_packet_unix: now_unix,
+                max_rate_kbps: Some(ticket.claims.max_rate_kbps.max(256)),
+                max_bytes: Some(ticket.claims.max_bytes),
+                slot_window_sec: now_unix,
+                slot_window_bytes: 0,
+            },
+        );
+        Ok(tag)
     }
 
     pub fn active_relay_count(&self, now_unix: i64) -> u32 {
@@ -144,8 +182,25 @@ impl DedicatedBlindRelay {
             if slot.expires_at_unix < now_unix {
                 remove_expired = true;
             } else {
+                let pkt_len = raw.len() as u64;
+                if let Some(cap) = slot.max_bytes
+                    && slot.bytes_forwarded.saturating_add(pkt_len) > cap
+                {
+                    return None;
+                }
+                if let Some(max_kbps) = slot.max_rate_kbps {
+                    if slot.slot_window_sec != now_unix {
+                        slot.slot_window_sec = now_unix;
+                        slot.slot_window_bytes = 0;
+                    }
+                    let slot_cap = (u64::from(max_kbps) * 1_000 / 8).max(1500);
+                    if slot.slot_window_bytes.saturating_add(pkt_len) > slot_cap {
+                        return None;
+                    }
+                    slot.slot_window_bytes = slot.slot_window_bytes.saturating_add(pkt_len);
+                }
                 slot.last_packet_unix = now_unix;
-                slot.bytes_forwarded = slot.bytes_forwarded.saturating_add(raw.len() as u64);
+                slot.bytes_forwarded = slot.bytes_forwarded.saturating_add(pkt_len);
                 if slot.leg_a.is_none() || slot.leg_a == Some(src) {
                     slot.leg_a = Some(src);
                     forward_to = slot.leg_b;
