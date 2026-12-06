@@ -44,6 +44,8 @@ use uuid::Uuid;
 pub const DEFAULT_SIGNAL_PORT: u16 = 36580;
 pub const DEFAULT_STUN_ALT_PORT: u16 = 36581;
 pub const DEFAULT_HTTP_WS_PORT: u16 = 36583;
+/// Peers that have not refreshed `RegisterPeer` within this window are evicted from the live table.
+pub const PEER_STALE_TTL_SECS: i64 = 120;
 
 /// Loads an existing cluster `Ed25519` root keypair from `key_dir/id_ed25519` (hex-encoded 32-byte seed),
 /// or generates and persists a new keypair (`id_ed25519` + `id_ed25519.pub`) on first boot.
@@ -215,8 +217,9 @@ impl ServerClusterState {
     }
 
     pub fn check_admin_auth(&self, headers: &HeaderMap) -> bool {
+        // Fail-closed: if no `--admin-token` is configured, deny all admin mutations.
         let Some(expected) = &self.admin_token else {
-            return true;
+            return false;
         };
         let Some(val) = headers
             .get(axum::http::header::AUTHORIZATION)
@@ -225,6 +228,14 @@ impl ServerClusterState {
             return false;
         };
         val.strip_prefix("Bearer ").map(str::trim) == Some(expected.as_str())
+    }
+
+    /// Removes stale peers that have not re-registered within `PEER_STALE_TTL_SECS`.
+    pub fn evict_stale_peers(&self, now_unix: i64) -> usize {
+        let before = self.peers.len();
+        self.peers
+            .retain(|_, p| now_unix.saturating_sub(p.last_seen_unix) <= PEER_STALE_TTL_SECS);
+        before.saturating_sub(self.peers.len())
     }
 
     pub fn current_telemetry(&self) -> NodeTelemetry {
@@ -295,6 +306,8 @@ impl ServerClusterState {
         exclude_b: &str,
         requester_group: Option<[u8; 32]>,
     ) -> Option<RegisteredPeer> {
+        let now = Self::now_unix();
+        self.evict_stale_peers(now);
         let mut l2_fallback = None;
         for entry in self.peers.iter() {
             let p = entry.value();
@@ -683,6 +696,11 @@ mod tests {
             "Bearer secret-cluster-token".parse().unwrap(),
         );
         assert!(state.check_admin_auth(&headers));
+
+        // Fail-closed when no admin token is configured
+        let unconfigured = ServerClusterState::new("sig-no-token", vec![]);
+        assert!(!unconfigured.check_admin_auth(&HeaderMap::new()));
+        assert!(!unconfigured.check_admin_auth(&headers));
     }
 
     #[tokio::test]

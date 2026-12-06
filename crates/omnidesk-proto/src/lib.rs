@@ -499,6 +499,30 @@ pub enum SessionMessage {
         points_norm: Vec<(f32, f32)>,
         clear_all: bool,
     },
+    RequestFrame {
+        keyframe: bool,
+    },
+    SetDisplayResolution {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    TunnelOpen {
+        channel_id: u32,
+        remote_port: u16,
+    },
+    TunnelData {
+        channel_id: u32,
+        seq: u32,
+        payload: Vec<u8>,
+    },
+    TunnelAck {
+        channel_id: u32,
+        ack_seq: u32,
+    },
+    TunnelClose {
+        channel_id: u32,
+    },
     SessionClose,
 }
 

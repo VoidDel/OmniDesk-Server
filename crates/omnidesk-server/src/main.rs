@@ -205,6 +205,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // Periodic stale peer reaper (evicts peers silent longer than PEER_STALE_TTL_SECS).
+    {
+        let reaper_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let evicted = reaper_state.evict_stale_peers(ServerClusterState::now_unix());
+                if evicted > 0 {
+                    tracing::debug!(evicted, "Evicted stale peers from signaling table");
+                }
+            }
+        });
+    }
+
     // Wait cleanly for Ctrl-C / SIGINT shutdown signal.
     tokio::signal::ctrl_c().await?;
     endpoint.shutdown();
