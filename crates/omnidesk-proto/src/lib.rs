@@ -523,6 +523,22 @@ pub enum SessionMessage {
     TunnelClose {
         channel_id: u32,
     },
+    SetVideoCodec {
+        codec: CodecFormat,
+        chroma: ChromaSubsampling,
+        target_bitrate_kbps: u32,
+    },
+    AudioFrame {
+        seq: u64,
+        pts_us: u64,
+        sample_rate: u32,
+        channels: u8,
+        opus_packet: Vec<u8>,
+    },
+    AudioControl {
+        enabled: bool,
+        bitrate_kbps: u32,
+    },
     SessionClose,
 }
 
