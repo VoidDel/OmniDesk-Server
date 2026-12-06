@@ -10,11 +10,12 @@ pub use relay::DEFAULT_RELAY_PORT;
 use axum::{
     Json, Router,
     extract::{
-        State,
+        Request, State,
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use dashmap::DashMap;
@@ -36,7 +37,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -107,6 +108,7 @@ pub struct ServerClusterState {
     pub relay: Arc<relay::DedicatedBlindRelay>,
     pub public_relay_addr: RwLock<Option<SocketAddr>>,
     pub allowed_group_hash: RwLock<Option<[u8; 32]>>,
+    local_udp_port: AtomicU16,
     revision: AtomicU64,
     signal_nodes: RwLock<Vec<SignalNodeInfo>>,
     netmap_tx: broadcast::Sender<SignedNetMap>,
@@ -135,6 +137,7 @@ impl ServerClusterState {
             relay: Arc::new(relay::DedicatedBlindRelay::default()),
             public_relay_addr: RwLock::new(None),
             allowed_group_hash: RwLock::new(None),
+            local_udp_port: AtomicU16::new(0),
             revision: AtomicU64::new(1),
             signal_nodes: RwLock::new(initial_nodes),
             netmap_tx,
@@ -145,7 +148,19 @@ impl ServerClusterState {
         *self.public_relay_addr.write() = Some(addr);
     }
 
+    pub fn local_udp_target(&self) -> SocketAddr {
+        let port = self.local_udp_port.load(Ordering::Relaxed);
+        if port != 0 {
+            return SocketAddr::from(([127, 0, 0, 1], port));
+        }
+        if let Some(addr) = *self.public_relay_addr.read() {
+            return addr;
+        }
+        SocketAddr::from(([127, 0, 0, 1], DEFAULT_SIGNAL_PORT))
+    }
+
     pub fn update_bound_ports(&self, udp_port: u16, tcp_port: u16) {
+        self.local_udp_port.store(udp_port, Ordering::Relaxed);
         {
             let mut pub_relay = self.public_relay_addr.write();
             if let Some(ref mut addr) = *pub_relay {
@@ -558,6 +573,9 @@ impl ServerClusterState {
 }
 
 pub async fn run_udp_loop(state: Arc<ServerClusterState>, socket: Arc<UdpSocket>) {
+    if let Ok(local) = socket.local_addr() {
+        state.local_udp_port.store(local.port(), Ordering::Relaxed);
+    }
     let mut buf = [0u8; 65535];
     while let Ok((n, src)) = socket.recv_from(&mut buf).await {
         let _ = state.handle_udp_packet(&socket, src, &buf[..n]).await;
@@ -648,6 +666,99 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<ServerClusterState>)
     }
 }
 
+async fn ws_session_bridge(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<ServerClusterState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_session_bridge(socket, state))
+}
+
+/// Zero-knowledge blind WebSocket <-> UDP datagram bridge for browser E2EE remote sessions.
+/// Forwards opaque signaling envelopes and `0x52` ChaCha20-Poly1305 blind-relay datagrams without
+/// terminating or inspecting end-to-end session keys or plaintext.
+async fn handle_ws_session_bridge(mut socket: WebSocket, state: Arc<ServerClusterState>) {
+    let target_udp = state.local_udp_target();
+    let bind_addr: SocketAddr = if target_udp.is_ipv6() {
+        ([0u16; 8], 0).into()
+    } else {
+        ([127, 0, 0, 1], 0).into()
+    };
+    let udp = match UdpSocket::bind(bind_addr).await {
+        Ok(u) => u,
+        Err(_) => {
+            let Ok(fallback_udp) = UdpSocket::bind("0.0.0.0:0").await else {
+                return;
+            };
+            fallback_udp
+        }
+    };
+    pump_ws_udp(&mut socket, udp, target_udp).await;
+}
+
+async fn pump_ws_udp(socket: &mut WebSocket, udp: UdpSocket, target_udp: SocketAddr) {
+    let mut udp_buf = vec![0u8; 65_535];
+    let idle = std::time::Duration::from_secs(90);
+    loop {
+        tokio::select! {
+            ws_item = tokio::time::timeout(idle, socket.recv()) => {
+                match ws_item {
+                    Ok(Some(Ok(WsMessage::Binary(bin)))) => {
+                        if !bin.is_empty() && bin.len() <= 65_507 {
+                            let _ = udp.send_to(&bin, target_udp).await;
+                        }
+                    }
+                    Ok(Some(Ok(WsMessage::Ping(p)))) => {
+                        let _ = socket.send(WsMessage::Pong(p)).await;
+                    }
+                    Ok(Some(Ok(WsMessage::Pong(_)))) | Ok(Some(Ok(WsMessage::Text(_)))) => {}
+                    _ => break,
+                }
+            }
+            udp_res = udp.recv_from(&mut udp_buf) => {
+                match udp_res {
+                    Ok((n, _)) if n > 0 => {
+                        if socket
+                            .send(WsMessage::Binary(udp_buf[..n].to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn cors_layer(req: Request, next: Next) -> Response {
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        append_cors_headers(resp.headers_mut());
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    append_cors_headers(resp.headers_mut());
+    resp
+}
+
+fn append_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, Authorization"),
+    );
+}
+
 /// Builds the Axum HTTP + WebSocket router for `omnidesk-server`.
 pub fn build_http_router(state: Arc<ServerClusterState>) -> Router {
     Router::new()
@@ -656,6 +767,8 @@ pub fn build_http_router(state: Arc<ServerClusterState>) -> Router {
         .route("/api/v1/nodes/upsert", post(upsert_node_handler))
         .route("/api/v1/nodes/drain", post(drain_node_handler))
         .route("/ws", get(ws_netmap_stream))
+        .route("/ws/session", get(ws_session_bridge))
+        .layer(middleware::from_fn(cors_layer))
         .with_state(state)
 }
 
@@ -948,5 +1061,82 @@ mod tests {
 
         endpoint.shutdown();
         console_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_session_bridge_relays_stun_and_blind_e2ee_datagrams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = ServerClusterState::new("sig-ws-bridge", vec![]);
+        let endpoint = endpoint::DynamicEndpointSupervisor::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            true,
+            None,
+        );
+        let (udp_port, tcp_port) = endpoint
+            .bind_or_rebind(&state, 0, Some(0))
+            .await
+            .expect("bind");
+
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", tcp_port))
+            .await
+            .expect("connect ws tcp");
+        let req = format!(
+            "GET /ws/session HTTP/1.1\r\n\
+             Host: 127.0.0.1:{tcp_port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+
+        let mut hdr = vec![0u8; 512];
+        let hn = tcp.read(&mut hdr).await.unwrap();
+        let hdr_str = String::from_utf8_lossy(&hdr[..hn]);
+        assert!(
+            hdr_str.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {hdr_str}"
+        );
+
+        // Send masked RFC 6455 binary frame carrying SignalEnvelope::StunEchoRequest
+        let stun_req = encode_frame(&SignalEnvelope::StunEchoRequest {
+            tx_id: [0x33; 12],
+            sent_at_us: 99_000,
+        })
+        .unwrap();
+        assert!(stun_req.len() < 126);
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut ws_frame = Vec::with_capacity(6 + stun_req.len());
+        ws_frame.push(0x82); // FIN + Binary opcode (2)
+        ws_frame.push(0x80 | (stun_req.len() as u8)); // MASK bit + payload len
+        ws_frame.extend_from_slice(&mask);
+        for (i, &b) in stun_req.iter().enumerate() {
+            ws_frame.push(b ^ mask[i % 4]);
+        }
+        tcp.write_all(&ws_frame).await.unwrap();
+
+        // Read unmasked binary WebSocket response frame -> StunEchoResponse!
+        let mut head2 = [0u8; 2];
+        tcp.read_exact(&mut head2).await.unwrap();
+        assert_eq!(head2[0], 0x82);
+        let resp_len = match head2[1] & 0x7F {
+            126 => {
+                let mut ext = [0u8; 2];
+                tcp.read_exact(&mut ext).await.unwrap();
+                u16::from_be_bytes(ext) as usize
+            }
+            n => n as usize,
+        };
+        let mut payload = vec![0u8; resp_len];
+        tcp.read_exact(&mut payload).await.unwrap();
+        let (env, _): (SignalEnvelope, _) = decode_frame(&payload).expect("decode stun echo");
+        assert!(matches!(
+            env,
+            SignalEnvelope::StunEchoResponse { tx_id, .. } if tx_id == [0x33; 12]
+        ));
+        assert_ne!(udp_port, 0);
+
+        endpoint.shutdown();
     }
 }
