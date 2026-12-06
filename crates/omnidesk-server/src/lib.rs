@@ -481,9 +481,19 @@ impl ServerClusterState {
                 target_device_id,
                 group_hash,
             } => {
-                if let Some(helper) =
+                // Loopback UDP sockets belong to `/ws/session` browser bridges, which forward
+                // `0x52` datagrams to this server's local relay socket by default. Prefer the
+                // server's own blind relay when enabled so an external L1 helper cannot hijack
+                // the slot away from the local WS bridge.
+                let prefer_local_relay = src.ip().is_loopback()
+                    && self.relay.is_enabled()
+                    && self.public_relay_addr.read().is_some();
+                let helper_opt = if prefer_local_relay {
+                    None
+                } else {
                     self.select_peer_relay(&requester_device_id, &target_device_id, group_hash)
-                {
+                };
+                if let Some(helper) = helper_opt {
                     let mut session_tag = [0u8; 16];
                     OsRng.fill_bytes(&mut session_tag);
                     let grant = sign_peer_relay_grant(
@@ -697,6 +707,7 @@ async fn handle_ws_session_bridge(mut socket: WebSocket, state: Arc<ServerCluste
 
 async fn pump_ws_udp(socket: &mut WebSocket, udp: UdpSocket, target_udp: SocketAddr) {
     let mut udp_buf = vec![0u8; 65_535];
+    let mut relay_target = target_udp;
     let idle = std::time::Duration::from_secs(90);
     loop {
         tokio::select! {
@@ -704,7 +715,12 @@ async fn pump_ws_udp(socket: &mut WebSocket, udp: UdpSocket, target_udp: SocketA
                 match ws_item {
                     Ok(Some(Ok(WsMessage::Binary(bin)))) => {
                         if !bin.is_empty() && bin.len() <= 65_507 {
-                            let _ = udp.send_to(&bin, target_udp).await;
+                            let dest = if bin[0] == omnidesk_proto::PEER_RELAY_MAGIC {
+                                relay_target
+                            } else {
+                                target_udp
+                            };
+                            let _ = udp.send_to(&bin, dest).await;
                         }
                     }
                     Ok(Some(Ok(WsMessage::Ping(p)))) => {
@@ -717,6 +733,14 @@ async fn pump_ws_udp(socket: &mut WebSocket, udp: UdpSocket, target_udp: SocketA
             udp_res = udp.recv_from(&mut udp_buf) => {
                 match udp_res {
                     Ok((n, _)) if n > 0 => {
+                        // Track assigned external PeerRelay target if self.relay was disabled.
+                        if n > 7
+                            && let Ok((SignalEnvelope::PeerRelayReady { relay_addr, .. }, _)) =
+                                decode_frame::<SignalEnvelope>(&udp_buf[..n])
+                            && relay_addr.port() != target_udp.port()
+                        {
+                            relay_target = relay_addr;
+                        }
                         if socket
                             .send(WsMessage::Binary(udp_buf[..n].to_vec().into()))
                             .await
