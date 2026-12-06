@@ -205,6 +205,8 @@ impl ServerClusterState {
             && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
         {
             *self.allowed_group_hash.write() = Some(arr);
+        } else if dir.allowed_group_hash_hex.trim().is_empty() {
+            *self.allowed_group_hash.write() = None;
         }
 
         let mut netmap_mutated = false;
