@@ -53,4 +53,138 @@ jobs:
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
+          draft: true
           files: ${{ matrix.archive }}
+
+  publish-release:
+    needs: [build-server]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Generate download table & publish Release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const { owner, repo } = context.repo;
+            const tag = context.ref.replace(/^refs\/tags\//, '');
+            const isPrerelease = tag.includes('-');
+
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner,
+              repo,
+              per_page: 100,
+            });
+            const release = releases.find((r) => r.tag_name === tag);
+            if (!release) {
+              throw new Error(`Release for tag ${tag} not found.`);
+            }
+
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              owner,
+              repo,
+              release_id: release.id,
+              per_page: 100,
+            });
+
+            function formatSize(bytes) {
+              if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+              return `${(bytes / 1024).toFixed(1)} KB`;
+            }
+
+            function classifyAsset(name) {
+              const lower = name.toLowerCase();
+              let platform = 'Other';
+              let platformOrder = 99;
+              let arch = 'x86_64';
+
+              if (lower.includes('arm64') || lower.includes('aarch64')) arch = 'arm64';
+              else if (lower.includes('x86_64') || lower.includes('amd64')) arch = 'x86_64';
+
+              if (lower.includes('linux')) {
+                platform = 'Linux';
+                platformOrder = 1;
+              } else if (lower.includes('macos') || lower.includes('darwin')) {
+                platform = 'macOS';
+                platformOrder = 2;
+                arch = arch === 'arm64' ? 'Apple Silicon (arm64)' : 'Intel (x86_64)';
+              } else if (lower.includes('windows')) {
+                platform = 'Windows';
+                platformOrder = 3;
+              }
+
+              return { platform, platformOrder, arch };
+            }
+
+            const rows = assets
+              .map((a) => ({
+                ...classifyAsset(a.name),
+                name: a.name,
+                size: formatSize(a.size),
+                url: a.browser_download_url,
+              }))
+              .sort((a, b) =>
+                a.platformOrder - b.platformOrder ||
+                a.arch.localeCompare(b.arch) ||
+                a.name.localeCompare(b.name)
+              );
+
+            const tableLines = [
+              '| 平台 | 架构 | 大小 | 下载链接 |',
+              '| --- | --- | --- | --- |',
+              ...rows.map((r) => `| **${r.platform}** | \`${r.arch}\` | ${r.size} | [${r.name}](${r.url}) |`),
+            ];
+
+            let curatedNotes = '';
+            const notesPath = path.join(process.cwd(), 'RELEASE_NOTES.md');
+            if (fs.existsSync(notesPath)) {
+              const raw = fs.readFileSync(notesPath, 'utf8');
+              const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const regex = new RegExp(`^##\\s+${escapedTag}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$)`, 'm');
+              const match = raw.match(regex);
+              if (match && match[1]) {
+                curatedNotes = match[1].trim();
+              }
+            }
+
+            let autoNotes = '';
+            try {
+              const generated = await github.rest.repos.generateReleaseNotes({
+                owner,
+                repo,
+                tag_name: tag,
+              });
+              autoNotes = (generated.data.body || '').trim();
+            } catch (err) {
+              core.warning(`generateReleaseNotes failed: ${err.message}`);
+            }
+
+            const bodySections = [
+              `## 📦 下载矩阵（平台 | 架构）`,
+              '',
+              ...tableLines,
+            ];
+
+            if (curatedNotes) {
+              bodySections.push('', '---', '', `## 📝 本次发布更新内容（${tag}）`, '', curatedNotes);
+            }
+
+            if (autoNotes) {
+              bodySections.push('', '---', '', '## 🔍 变更记录（Changelog）', '', autoNotes);
+            }
+
+            await github.rest.repos.updateRelease({
+              owner,
+              repo,
+              release_id: release.id,
+              name: `OmniDesk Server ${tag}`,
+              body: bodySections.join('\n'),
+              draft: false,
+              prerelease: isPrerelease,
+              make_latest: isPrerelease ? 'false' : 'true',
+            });
