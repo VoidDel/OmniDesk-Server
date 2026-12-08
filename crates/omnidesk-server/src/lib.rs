@@ -396,7 +396,9 @@ impl ServerClusterState {
                     }
                     return Ok(());
                 }
-                if nat_profile.public_v4.is_none() && src.is_ipv4() {
+                // Loopback is the server-side `/ws/session` bridge, not the peer's
+                // public address. Storing it made controllers punch 127.0.0.1.
+                if nat_profile.public_v4.is_none() && src.is_ipv4() && !src.ip().is_loopback() {
                     nat_profile.public_v4 = Some(src);
                 }
                 let cert = issue_host_certificate(&self.root_sk, &device_id, identity_pubkey, now);
