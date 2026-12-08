@@ -89,6 +89,11 @@ impl DedicatedBlindRelay {
         );
     }
 
+    /// Releases an active relay slot immediately (e.g. after background P2P upgrade succeeds).
+    pub fn release_slot(&self, session_tag: &[u8; 16]) -> bool {
+        self.slots.remove(session_tag).is_some()
+    }
+
     /// Verifies a Control-Plane Ed25519 `SignedRelayTicket` in memory (`< 10 us`) and allocates a
     /// rate-limited & quota-capped VIP blind relay slot (`doc/03 §4.2`).
     pub fn allocate_vip_ticket_slot(

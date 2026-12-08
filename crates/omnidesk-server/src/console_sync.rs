@@ -76,6 +76,7 @@ async fn post_heartbeat_once(
         cfg.console_url.trim_end_matches('/')
     );
     let udp_port = endpoint.active_udp_port();
+    let stun_alt_port = endpoint.active_stun_alt_port();
     let ws_port = endpoint.active_tcp_port();
     let public_addr = SocketAddr::new(cfg.advertised_ip, udp_port);
 
@@ -88,7 +89,11 @@ async fn post_heartbeat_once(
         host_domain: (!cfg.host_domain.is_empty() && cfg.host_domain != "localhost")
             .then(|| cfg.host_domain.clone()),
         public_addr: public_addr.to_string(),
-        stun_alt_port: Some(udp_port),
+        stun_alt_port: Some(if stun_alt_port > 0 {
+            stun_alt_port
+        } else {
+            udp_port
+        }),
         relay_port: Some(udp_port),
         ws_port: Some(ws_port),
         port_fixed: Some(endpoint.is_fixed()),

@@ -1,15 +1,14 @@
 use clap::Parser;
 use omnidesk_proto::{NodeLifecycle, NodeTelemetry, SignalNodeInfo};
 use omnidesk_server::{
-    DEFAULT_SIGNAL_PORT, ServerClusterState,
+    DEFAULT_SIGNAL_PORT, DEFAULT_STUN_ALT_PORT, ServerClusterState,
     console_sync::{ConsoleEnrollmentConfig, spawn_console_sync_loop},
     endpoint::{DynamicEndpointSupervisor, load_persisted_port},
-    load_or_generate_root_keypair, run_udp_loop,
+    load_or_generate_root_keypair,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::net::UdpSocket;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -150,7 +149,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             vec![]
         },
-        stun_alt_port: initial_udp_port,
+        stun_alt_port: cli.stun_alt.map(|a| a.port()).unwrap_or(
+            if initial_udp_port == DEFAULT_SIGNAL_PORT {
+                DEFAULT_STUN_ALT_PORT
+            } else {
+                initial_udp_port.saturating_add(1)
+            },
+        ),
         ws_port: explicit_tcp_port.unwrap_or(initial_udp_port),
         node_pubkey: state.root_vk.to_bytes(),
         status: NodeLifecycle::Online,
@@ -159,19 +164,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let endpoint = DynamicEndpointSupervisor::new(bind_ip, port_fixed, Some(cli.key_dir.clone()));
-    let (bound_udp_port, bound_tcp_port) = endpoint
-        .bind_or_rebind(&state, initial_udp_port, explicit_tcp_port)
+    let (bound_udp_port, bound_stun_alt_port, bound_tcp_port) = endpoint
+        .bind_or_rebind_with_stun_alt(
+            &state,
+            initial_udp_port,
+            cli.stun_alt.map(|a| a.port()),
+            explicit_tcp_port,
+        )
         .await?;
     if !advertised_ip.is_unspecified() {
         state.set_public_relay_addr(SocketAddr::new(advertised_ip, bound_udp_port));
-    }
-
-    if let Some(alt_addr) = cli.stun_alt {
-        let alt_udp = Arc::new(UdpSocket::bind(alt_addr).await?);
-        let s_alt = Arc::clone(&state);
-        tokio::spawn(async move {
-            run_udp_loop(s_alt, alt_udp).await;
-        });
     }
 
     tracing::info!(
@@ -179,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         region = %cli.region,
         pubkey = %pubkey_hex,
         unified_udp_port = bound_udp_port,
+        stun_alt_port = bound_stun_alt_port,
         http_ws_port = bound_tcp_port,
         port_mode = if port_fixed { "fixed" } else { "dynamic" },
         owner_bound = cli.owner_id.is_some(),

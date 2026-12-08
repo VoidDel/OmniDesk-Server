@@ -160,6 +160,15 @@ impl ServerClusterState {
     }
 
     pub fn update_bound_ports(&self, udp_port: u16, tcp_port: u16) {
+        self.update_bound_ports_with_stun_alt(udp_port, udp_port, tcp_port);
+    }
+
+    pub fn update_bound_ports_with_stun_alt(
+        &self,
+        udp_port: u16,
+        stun_alt_port: u16,
+        tcp_port: u16,
+    ) {
         self.local_udp_port.store(udp_port, Ordering::Relaxed);
         {
             let mut pub_relay = self.public_relay_addr.write();
@@ -185,8 +194,8 @@ impl ServerClusterState {
                         netmap_mutated = true;
                     }
                 }
-                if node.stun_alt_port != udp_port || node.ws_port != tcp_port {
-                    node.stun_alt_port = udp_port;
+                if node.stun_alt_port != stun_alt_port || node.ws_port != tcp_port {
+                    node.stun_alt_port = stun_alt_port;
                     node.ws_port = tcp_port;
                     netmap_mutated = true;
                 }
@@ -401,6 +410,9 @@ impl ServerClusterState {
                 if nat_profile.public_v4.is_none() && src.is_ipv4() && !src.ip().is_loopback() {
                     nat_profile.public_v4 = Some(src);
                 }
+                if nat_profile.public_v6.is_none() && src.is_ipv6() && !src.ip().is_loopback() {
+                    nat_profile.public_v6 = Some(src);
+                }
                 let cert = issue_host_certificate(&self.root_sk, &device_id, identity_pubkey, now);
                 self.peers.insert(
                     device_id.clone(),
@@ -580,6 +592,70 @@ impl ServerClusterState {
                     }
                 }
             }
+            SignalEnvelope::PeerRelayRelease {
+                session_id,
+                session_tag,
+            } => {
+                if self.relay.release_slot(&session_tag) {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        "Released blind relay slot after direct P2P upgrade"
+                    );
+                }
+            }
+            SignalEnvelope::DedicatedRelayRequest {
+                session_id,
+                target_device_id,
+                group_hash,
+                ..
+            } => {
+                let allowed_group = *self.allowed_group_hash.read();
+                let public_relay_opt = *self.public_relay_addr.read();
+                let group_permitted = allowed_group.is_none() || group_hash == allowed_group;
+                if let Some(relay_addr) = public_relay_opt
+                    && self.relay.is_enabled()
+                    && group_permitted
+                {
+                    let mut session_tag = [0u8; 16];
+                    OsRng.fill_bytes(&mut session_tag);
+                    let expires_at_unix = now + 3600;
+                    self.relay.allocate_slot(session_tag, expires_at_unix, now);
+                    let grant = sign_peer_relay_grant(
+                        &self.root_sk,
+                        PeerRelayGrantPayload {
+                            grant_id: Uuid::new_v4(),
+                            session_tag,
+                            max_kbps: self.relay.max_mbps().saturating_mul(1000),
+                            max_bytes: 10 * 1024 * 1024 * 1024,
+                            expires_at_unix,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    let ready = SignalEnvelope::PeerRelayReady {
+                        session_id,
+                        relay_addr,
+                        session_tag,
+                        grant,
+                    };
+                    if let Ok(bytes) = encode_frame(&ready) {
+                        let _ = socket.send_to(&bytes, src).await;
+                        if let Some(target) = self.peers.get(&target_device_id) {
+                            let _ = socket.send_to(&bytes, target.observed_addr).await;
+                        }
+                    }
+                } else {
+                    let err = SignalEnvelope::Error {
+                        code: "NO_DEDICATED_RELAY_AVAILABLE".into(),
+                        message:
+                            "Dedicated server relay is disabled or not permitted for this account"
+                                .into(),
+                    };
+                    if let Ok(bytes) = encode_frame(&err) {
+                        let _ = socket.send_to(&bytes, src).await;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -593,6 +669,27 @@ pub async fn run_udp_loop(state: Arc<ServerClusterState>, socket: Arc<UdpSocket>
     let mut buf = [0u8; 65535];
     while let Ok((n, src)) = socket.recv_from(&mut buf).await {
         let _ = state.handle_udp_packet(&socket, src, &buf[..n]).await;
+    }
+}
+
+/// Secondary UDP STUN-Alt listener for RFC 5780 multi-port NAT mapping classification.
+/// Unlike `run_udp_loop`, it does not overwrite `state.local_udp_port`.
+pub async fn run_stun_alt_loop(state: Arc<ServerClusterState>, socket: Arc<UdpSocket>) {
+    let mut buf = [0u8; 2048];
+    while let Ok((n, src)) = socket.recv_from(&mut buf).await {
+        if let Ok((SignalEnvelope::StunEchoRequest { tx_id, sent_at_us }, _)) =
+            decode_frame::<SignalEnvelope>(&buf[..n])
+        {
+            let reply = SignalEnvelope::StunEchoResponse {
+                tx_id,
+                sent_at_us,
+                observed_addr: src,
+                telemetry: state.current_telemetry(),
+            };
+            if let Ok(bytes) = encode_frame(&reply) {
+                let _ = socket.send_to(&bytes, src).await;
+            }
+        }
     }
 }
 
@@ -1166,5 +1263,123 @@ mod tests {
         assert_ne!(udp_port, 0);
 
         endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dual_stun_alt_port_dedicated_relay_and_release_work() {
+        let state = ServerClusterState::new(
+            "dual-stun-01",
+            vec![SignalNodeInfo {
+                node_id: "dual-stun-01".into(),
+                region_id: "local".into(),
+                host_domain: "localhost".into(),
+                ipv4_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+                ipv6_addrs: vec![],
+                stun_alt_port: 0,
+                ws_port: 0,
+                node_pubkey: [0u8; 32],
+                status: NodeLifecycle::Online,
+                weight: 100,
+                telemetry: NodeTelemetry::default(),
+            }],
+        );
+        let ep = crate::endpoint::DynamicEndpointSupervisor::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            false,
+            None,
+        );
+        let (udp_port, stun_alt_port, _tcp_port) = ep
+            .bind_or_rebind_with_stun_alt(&state, 0, None, None)
+            .await
+            .expect("bind dual STUN");
+        assert_ne!(udp_port, 0);
+        assert_ne!(stun_alt_port, 0);
+        assert_ne!(
+            udp_port, stun_alt_port,
+            "STUN alt port must be distinct from primary UDP port"
+        );
+        let nm = state.current_signed_netmap();
+        assert_eq!(nm.payload.signal_nodes[0].stun_alt_port, stun_alt_port);
+        assert_eq!(state.local_udp_target().port(), udp_port);
+
+        // Probe both primary and secondary STUN ports from the same client socket
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (port, tag_byte) in [(udp_port, 0xA1u8), (stun_alt_port, 0xB2u8)] {
+            let req = encode_frame(&SignalEnvelope::StunEchoRequest {
+                tx_id: [tag_byte; 12],
+                sent_at_us: 1234,
+            })
+            .unwrap();
+            probe_sock
+                .send_to(&req, SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 2048];
+            let (n, src) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                probe_sock.recv_from(&mut buf),
+            )
+            .await
+            .expect("STUN reply")
+            .unwrap();
+            assert_eq!(src.port(), port);
+            let (env, _): (SignalEnvelope, _) = decode_frame(&buf[..n]).unwrap();
+            assert!(matches!(
+                env,
+                SignalEnvelope::StunEchoResponse { tx_id, observed_addr, .. }
+                    if tx_id == [tag_byte; 12] && observed_addr.port() == probe_sock.local_addr().unwrap().port()
+            ));
+        }
+
+        // Request DedicatedRelayRequest (ForceRelay) and then release it with PeerRelayRelease
+        let sid = Uuid::new_v4();
+        let req = encode_frame(&SignalEnvelope::DedicatedRelayRequest {
+            session_id: sid,
+            requester_device_id: "111222333".into(),
+            target_device_id: "444555666".into(),
+            group_hash: None,
+        })
+        .unwrap();
+        let primary = SocketAddr::from(([127, 0, 0, 1], udp_port));
+        probe_sock.send_to(&req, primary).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            probe_sock.recv_from(&mut buf),
+        )
+        .await
+        .expect("DedicatedRelayReady")
+        .unwrap();
+        let (env, _): (SignalEnvelope, _) = decode_frame(&buf[..n]).unwrap();
+        let session_tag = match env {
+            SignalEnvelope::PeerRelayReady {
+                session_id,
+                session_tag,
+                ..
+            } if session_id == sid => session_tag,
+            other => panic!("unexpected envelope: {other:?}"),
+        };
+
+        let rel = encode_frame(&SignalEnvelope::PeerRelayRelease {
+            session_id: sid,
+            session_tag,
+        })
+        .unwrap();
+        probe_sock.send_to(&rel, primary).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Slot is released so forwarding returns None
+        let pkt = omnidesk_proto::encode_blind_relay_packet(&session_tag, b"test");
+        assert!(
+            state
+                .relay
+                .resolve_forward_target(
+                    probe_sock.local_addr().unwrap(),
+                    &pkt,
+                    ServerClusterState::now_unix(),
+                )
+                .is_none()
+        );
+
+        ep.shutdown();
     }
 }

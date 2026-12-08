@@ -91,13 +91,15 @@ pub fn decode_blind_relay_packet(packet: &[u8]) -> Result<([u8; 16], &[u8]), Pro
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionMode {
-    /// Prefer 5-stage UDP hole punching, falling back to PeerRelay UDP mesh if needed.
+    /// Prefer 5-stage UDP hole punching (800ms race), falling back to relay with background P2P upgrade.
     #[default]
     Auto,
-    /// Strictly direct UDP hole punching only.
+    /// Strictly direct UDP hole punching only (never requests relay).
     ForceDirect,
-    /// Route through end-to-end encrypted PeerRelay mesh.
+    /// Route through end-to-end encrypted PeerRelay mesh (prefer L1/L2 client relay, fallback to server).
     PeerRelay,
+    /// Strictly route through dedicated VIP/cloud server blind relay (skips P2P punching & client helpers).
+    ForceRelay,
 }
 
 /// Lifecycle state of a server node in `NetMap` (enables zero-downtime graceful drain).
@@ -261,6 +263,18 @@ pub enum SignalEnvelope {
     Error {
         code: String,
         message: String,
+    },
+    /// Releases an active blind relay slot immediately after a background P2P upgrade succeeds.
+    PeerRelayRelease {
+        session_id: Uuid,
+        session_tag: [u8; 16],
+    },
+    /// Explicitly requests a dedicated VIP/cloud relay slot (`ConnectionMode::ForceRelay`).
+    DedicatedRelayRequest {
+        session_id: Uuid,
+        requester_device_id: String,
+        target_device_id: String,
+        group_hash: Option<[u8; 32]>,
     },
 }
 
