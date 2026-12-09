@@ -276,6 +276,51 @@ pub enum SignalEnvelope {
         target_device_id: String,
         group_hash: Option<[u8; 32]>,
     },
+    /// Server-initiated graceful drain / overload notice prompting active QUIC relay sessions
+    /// to perform Make-Before-Break migration to a healthy backup node.
+    RelayMigrateNotice {
+        session_id: Uuid,
+        session_tag: [u8; 16],
+        draining_node_id: String,
+        reason: String,
+    },
+    /// PeerRelay Helper watchdog eviction notice (CPU/load/metered network), triggering < 300ms failover.
+    PeerRelayEvict {
+        session_tag: [u8; 16],
+        reason: String,
+    },
+    /// VIP edge-verified blind relay allocation carrying a Console Ed25519-signed `SignedRelayTicket`.
+    DedicatedRelayTicketRequest {
+        session_id: Uuid,
+        requester_device_id: String,
+        target_device_id: String,
+        ticket: SignedRelayTicket,
+    },
+    /// Instructs a PeerRelay Helper behind Restricted Cone NAT to send reverse pinhole UDP packets to peers.
+    PeerRelayReversePunch {
+        session_tag: [u8; 16],
+        peer_candidates: Vec<SocketAddr>,
+    },
+    /// L3 self-bootstrap request from any live signaling node when `RegisterAck.netmap_revision > local_rev`.
+    NetMapSyncRequest {
+        current_revision: u64,
+    },
+    /// Back-to-back packet-pair bandwidth probe (typically 1200B padded) for `estimate_packet_pair_mbps`.
+    StunPacketPairProbe {
+        tx_id: [u8; 12],
+        seq: u8,
+        sent_at_us: u64,
+        padding: Vec<u8>,
+    },
+    /// Echo for `StunPacketPairProbe` carrying server monotonic arrival time (`server_recv_us`) + telemetry.
+    StunPacketPairReply {
+        tx_id: [u8; 12],
+        seq: u8,
+        sent_at_us: u64,
+        server_recv_us: u64,
+        observed_addr: SocketAddr,
+        telemetry: NodeTelemetry,
+    },
 }
 
 /// Out-of-band `Disco` path discovery probes sent directly over UDP candidates.

@@ -44,6 +44,8 @@ pub struct EnrollServerHeartbeatRequest {
     pub active_peers: Option<u32>,
     pub used_bandwidth_bps: Option<u64>,
     pub cpu_usage_ratio: Option<f32>,
+    #[serde(default)]
+    pub server_egress_loss: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +82,7 @@ async fn post_heartbeat_once(
     let ws_port = endpoint.active_tcp_port();
     let public_addr = SocketAddr::new(cfg.advertised_ip, udp_port);
 
+    let tel = state.current_telemetry();
     let payload = EnrollServerHeartbeatRequest {
         owner_id: cfg.owner_id.clone(),
         server_id: state.node_id.clone(),
@@ -101,8 +104,9 @@ async fn post_heartbeat_once(
         node_pubkey_hex: hex::encode(state.root_vk.to_bytes()),
         active_relays: Some(state.relay.active_relay_count(now)),
         active_peers: Some(state.peers.len() as u32),
-        used_bandwidth_bps: Some(state.relay.used_bandwidth_bps(now)),
-        cpu_usage_ratio: Some(0.08),
+        used_bandwidth_bps: Some(tel.used_bandwidth_bps),
+        cpu_usage_ratio: Some(tel.cpu_usage_ratio),
+        server_egress_loss: Some(tel.server_egress_loss),
     };
 
     let resp = client
@@ -190,12 +194,12 @@ pub fn spawn_console_sync_loop(
             }
         }
 
-        let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        let mut ticker = tokio::time::interval(Duration::from_secs(3));
         ticker.tick().await;
         loop {
             ticker.tick().await;
             if let Err(err) = sync_once_with_console(&client, &state, &endpoint, &cfg).await {
-                tracing::warn!(error = %err, "Periodic Console heartbeat sync failed");
+                tracing::warn!(error = %err, "Periodic 3s Console telemetry sync failed");
             }
         }
     })

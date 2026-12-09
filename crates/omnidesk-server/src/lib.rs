@@ -13,7 +13,7 @@ use axum::{
         Request, State,
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -29,7 +29,7 @@ use omnidesk_proto::{
     PeerRelayGrantPayload, SignalEnvelope, SignalNodeInfo, SignedNetMap, decode_frame,
     encode_frame,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,8 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -47,6 +48,10 @@ pub const DEFAULT_STUN_ALT_PORT: u16 = 36581;
 pub const DEFAULT_HTTP_WS_PORT: u16 = 36583;
 /// Peers that have not refreshed `RegisterPeer` within this window are evicted from the live table.
 pub const PEER_STALE_TTL_SECS: i64 = 120;
+/// Anti-abuse guard caps signaling messages per source IP per second (allows probes & multi-node).
+const SIGNAL_RATE_LIMIT_PPS: u32 = 120;
+/// Maximum allowed UDP signaling envelope size (allows 1200B `StunPacketPairProbe` + small certs).
+const MAX_SIGNAL_ENVELOPE_BYTES: usize = 4096;
 
 /// Loads an existing cluster `Ed25519` root keypair from `key_dir/id_ed25519` (hex-encoded 32-byte seed),
 /// or generates and persists a new keypair (`id_ed25519` + `id_ed25519.pub`) on first boot.
@@ -112,6 +117,12 @@ pub struct ServerClusterState {
     revision: AtomicU64,
     signal_nodes: RwLock<Vec<SignalNodeInfo>>,
     netmap_tx: broadcast::Sender<SignedNetMap>,
+    server_start: Instant,
+    active_udp_socket: RwLock<Option<Arc<UdpSocket>>>,
+    signal_rate_limiter: DashMap<SocketAddr, (i64, u32)>,
+    last_cpu_sample_ms: AtomicU64,
+    cached_cpu_bits: AtomicU32,
+    prev_proc_stat: Mutex<Option<(u64, u64)>>,
 }
 
 impl ServerClusterState {
@@ -141,6 +152,12 @@ impl ServerClusterState {
             revision: AtomicU64::new(1),
             signal_nodes: RwLock::new(initial_nodes),
             netmap_tx,
+            server_start: Instant::now(),
+            active_udp_socket: RwLock::new(None),
+            signal_rate_limiter: DashMap::new(),
+            last_cpu_sample_ms: AtomicU64::new(0),
+            cached_cpu_bits: AtomicU32::new(0.05f32.to_bits()),
+            prev_proc_stat: Mutex::new(None),
         })
     }
 
@@ -219,6 +236,7 @@ impl ServerClusterState {
         }
 
         let mut netmap_mutated = false;
+        let mut entered_draining = false;
         {
             let mut list = self.signal_nodes.write();
             if let Some(node) = list.iter_mut().find(|n| n.node_id == self.node_id)
@@ -226,6 +244,8 @@ impl ServerClusterState {
                     || node.status != dir.status
                     || node.region_id != dir.region_id)
             {
+                entered_draining =
+                    node.status != NodeLifecycle::Draining && dir.status == NodeLifecycle::Draining;
                 node.weight = dir.weight;
                 node.status = dir.status;
                 node.region_id = dir.region_id.clone();
@@ -236,6 +256,33 @@ impl ServerClusterState {
             self.revision.fetch_add(1, Ordering::SeqCst);
             let _ = self.netmap_tx.send(self.current_signed_netmap());
         }
+        if entered_draining {
+            self.spawn_drain_notification("Console marked node Draining");
+        }
+    }
+
+    fn spawn_drain_notification(&self, reason: &str) {
+        let Some(sock) = self.active_udp_socket.read().clone() else {
+            return;
+        };
+        let now = Self::now_unix();
+        let targets = self.relay.active_drain_targets(now);
+        if targets.is_empty() {
+            return;
+        }
+        let draining_node_id = self.node_id.clone();
+        let reason_owned = reason.to_owned();
+        tokio::spawn(async move {
+            let _ = dispatch_drain_notices(&sock, &draining_node_id, &reason_owned, targets).await;
+        });
+    }
+
+    /// Actively pushes `SignalEnvelope::RelayMigrateNotice` to every active blind relay session
+    /// so QUIC sessions perform Make-Before-Break migration immediately before draining completes.
+    pub async fn notify_draining_sessions(&self, socket: &UdpSocket, reason: &str) -> usize {
+        let now = Self::now_unix();
+        let targets = self.relay.active_drain_targets(now);
+        dispatch_drain_notices(socket, &self.node_id, reason, targets).await
     }
 
     pub fn now_unix() -> i64 {
@@ -264,17 +311,64 @@ impl ServerClusterState {
         before.saturating_sub(self.peers.len())
     }
 
+    fn sample_cpu_usage_ratio(&self, active_relays: u32, relay_bps: u64) -> f32 {
+        let elapsed_ms = self.server_start.elapsed().as_millis() as u64;
+        let last_ms = self.last_cpu_sample_ms.load(Ordering::Relaxed);
+        if elapsed_ms.saturating_sub(last_ms) < 3_000 && last_ms > 0 {
+            return f32::from_bits(self.cached_cpu_bits.load(Ordering::Relaxed));
+        }
+
+        let ratio = if let Ok(stat) = fs::read_to_string("/proc/stat")
+            && let Some(line) = stat.lines().next()
+        {
+            let nums: Vec<u64> = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|v| v.parse::<u64>().ok())
+                .collect();
+            if nums.len() >= 4 {
+                let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+                let total: u64 = nums.iter().sum();
+                let busy = total.saturating_sub(idle);
+                let mut prev = self.prev_proc_stat.lock();
+                let val = match *prev {
+                    Some((prev_busy, prev_total)) if total > prev_total => {
+                        let d_busy = busy.saturating_sub(prev_busy) as f64;
+                        let d_total = total.saturating_sub(prev_total) as f64;
+                        (d_busy / d_total).clamp(0.0, 1.0) as f32
+                    }
+                    _ => 0.05,
+                };
+                *prev = Some((busy, total));
+                val
+            } else {
+                0.05
+            }
+        } else {
+            let max_bps = (u64::from(self.relay.max_mbps()) * 1_000_000).max(1) as f32;
+            let bw_load = (relay_bps as f32 / max_bps).clamp(0.0, 1.0);
+            let user_load = ((active_relays as f32) * 0.02).clamp(0.0, 0.5);
+            (0.02 + bw_load * 0.4 + user_load).clamp(0.0, 1.0)
+        };
+
+        self.cached_cpu_bits
+            .store(ratio.to_bits(), Ordering::Relaxed);
+        self.last_cpu_sample_ms
+            .store(elapsed_ms.max(1), Ordering::Relaxed);
+        ratio
+    }
+
     pub fn current_telemetry(&self) -> NodeTelemetry {
         let now = Self::now_unix();
+        let active_relays = self.relay.active_relay_count(now);
         let relay_bps = self.relay.used_bandwidth_bps(now);
         NodeTelemetry {
-            active_users: (self.peers.len() as u32)
-                .saturating_add(self.relay.active_relay_count(now)),
+            active_users: (self.peers.len() as u32).saturating_add(active_relays),
             max_users: 50_000,
             used_bandwidth_bps: ((self.peers.len() as u64) * 32_000).saturating_add(relay_bps),
             max_bandwidth_bps: u64::from(self.relay.max_mbps()).saturating_mul(1_000_000),
-            cpu_usage_ratio: 0.12,
-            server_egress_loss: 0.0,
+            cpu_usage_ratio: self.sample_cpu_usage_ratio(active_relays, relay_bps),
+            server_egress_loss: self.relay.egress_loss_ratio(),
         }
     }
 
@@ -321,6 +415,9 @@ impl ServerClusterState {
         self.revision.fetch_add(1, Ordering::SeqCst);
         let signed = self.current_signed_netmap();
         let _ = self.netmap_tx.send(signed.clone());
+        if node_id == self.node_id && status == NodeLifecycle::Draining {
+            self.spawn_drain_notification("Admin transitioned node to Draining");
+        }
         Some(signed)
     }
 
@@ -366,6 +463,21 @@ impl ServerClusterState {
             return Ok(());
         }
 
+        if raw.len() > MAX_SIGNAL_ENVELOPE_BYTES {
+            return Err("signaling packet exceeded maximum allowed size".to_owned());
+        }
+        {
+            let mut rl = self.signal_rate_limiter.entry(src).or_insert((now, 0));
+            if rl.0 != now {
+                *rl = (now, 1);
+            } else {
+                rl.1 = rl.1.saturating_add(1);
+                if rl.1 > SIGNAL_RATE_LIMIT_PPS {
+                    return Ok(());
+                }
+            }
+        }
+
         let (env, _): (SignalEnvelope, usize) = decode_frame(raw).map_err(|e| e.to_string())?;
 
         match env {
@@ -378,6 +490,35 @@ impl ServerClusterState {
                 };
                 let bytes = encode_frame(&reply).map_err(|e| e.to_string())?;
                 let _ = socket.send_to(&bytes, src).await;
+            }
+            SignalEnvelope::StunPacketPairProbe {
+                tx_id,
+                seq,
+                sent_at_us,
+                ..
+            } => {
+                let server_recv_us = self.server_start.elapsed().as_micros() as u64;
+                let reply = SignalEnvelope::StunPacketPairReply {
+                    tx_id,
+                    seq,
+                    sent_at_us,
+                    server_recv_us,
+                    observed_addr: src,
+                    telemetry: self.current_telemetry(),
+                };
+                let bytes = encode_frame(&reply).map_err(|e| e.to_string())?;
+                let _ = socket.send_to(&bytes, src).await;
+            }
+            SignalEnvelope::NetMapSyncRequest { current_revision } => {
+                let latest_rev = self.revision.load(Ordering::SeqCst);
+                if latest_rev > current_revision {
+                    let push = SignalEnvelope::NetMapPush {
+                        netmap: self.current_signed_netmap(),
+                    };
+                    if let Ok(bytes) = encode_frame(&push) {
+                        let _ = socket.send_to(&bytes, src).await;
+                    }
+                }
             }
             SignalEnvelope::RegisterPeer {
                 device_id,
@@ -512,13 +653,19 @@ impl ServerClusterState {
                 if let Some(helper) = helper_opt {
                     let mut session_tag = [0u8; 16];
                     OsRng.fill_bytes(&mut session_tag);
+                    let is_l1_same_group = group_hash.is_some() && helper.group_hash == group_hash;
+                    let (max_kbps, max_bytes) = if is_l1_same_group {
+                        (helper.max_relay_kbps.max(16_000), 2 * 1024 * 1024 * 1024)
+                    } else {
+                        (helper.max_relay_kbps.clamp(1024, 4096), 512 * 1024 * 1024)
+                    };
                     let grant = sign_peer_relay_grant(
                         &self.root_sk,
                         PeerRelayGrantPayload {
                             grant_id: Uuid::new_v4(),
                             session_tag,
-                            max_kbps: helper.max_relay_kbps.max(2048),
-                            max_bytes: 512 * 1024 * 1024,
+                            max_kbps,
+                            max_bytes,
                             expires_at_unix: now + 3600,
                         },
                     )
@@ -531,6 +678,44 @@ impl ServerClusterState {
                         let _ = socket.send_to(&bytes, helper.observed_addr).await;
                     }
 
+                    // Send peer candidate addresses to Helper so Restricted-Cone Helpers punch out pinholes.
+                    let mut peer_candidates = vec![src];
+                    if let Some(req_peer) = self.peers.get(&requester_device_id) {
+                        for c in [
+                            req_peer.nat_profile.public_v4,
+                            req_peer.nat_profile.public_v6,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if !peer_candidates.contains(&c) {
+                                peer_candidates.push(c);
+                            }
+                        }
+                    }
+                    let target_obs = self.peers.get(&target_device_id).map(|t| {
+                        for c in [
+                            Some(t.observed_addr),
+                            t.nat_profile.public_v4,
+                            t.nat_profile.public_v6,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if !peer_candidates.contains(&c) {
+                                peer_candidates.push(c);
+                            }
+                        }
+                        t.observed_addr
+                    });
+                    let rev_punch = SignalEnvelope::PeerRelayReversePunch {
+                        session_tag,
+                        peer_candidates,
+                    };
+                    if let Ok(bytes) = encode_frame(&rev_punch) {
+                        let _ = socket.send_to(&bytes, helper.observed_addr).await;
+                    }
+
                     let ready = SignalEnvelope::PeerRelayReady {
                         session_id,
                         relay_addr: helper.observed_addr,
@@ -539,8 +724,8 @@ impl ServerClusterState {
                     };
                     if let Ok(bytes) = encode_frame(&ready) {
                         let _ = socket.send_to(&bytes, src).await;
-                        if let Some(target) = self.peers.get(&target_device_id) {
-                            let _ = socket.send_to(&bytes, target.observed_addr).await;
+                        if let Some(target_addr) = target_obs {
+                            let _ = socket.send_to(&bytes, target_addr).await;
                         }
                     }
                 } else {
@@ -555,6 +740,14 @@ impl ServerClusterState {
                         OsRng.fill_bytes(&mut session_tag);
                         let expires_at_unix = now + 3600;
                         self.relay.allocate_slot(session_tag, expires_at_unix, now);
+                        let target_addr =
+                            self.peers.get(&target_device_id).map(|t| t.observed_addr);
+                        self.relay.register_slot_signal_peers(
+                            &session_tag,
+                            session_id,
+                            src,
+                            target_addr,
+                        );
                         let grant = sign_peer_relay_grant(
                             &self.root_sk,
                             PeerRelayGrantPayload {
@@ -575,8 +768,8 @@ impl ServerClusterState {
                         };
                         if let Ok(bytes) = encode_frame(&ready) {
                             let _ = socket.send_to(&bytes, src).await;
-                            if let Some(target) = self.peers.get(&target_device_id) {
-                                let _ = socket.send_to(&bytes, target.observed_addr).await;
+                            if let Some(ta) = target_addr {
+                                let _ = socket.send_to(&bytes, ta).await;
                             }
                         }
                     } else {
@@ -620,6 +813,13 @@ impl ServerClusterState {
                     OsRng.fill_bytes(&mut session_tag);
                     let expires_at_unix = now + 3600;
                     self.relay.allocate_slot(session_tag, expires_at_unix, now);
+                    let target_addr = self.peers.get(&target_device_id).map(|t| t.observed_addr);
+                    self.relay.register_slot_signal_peers(
+                        &session_tag,
+                        session_id,
+                        src,
+                        target_addr,
+                    );
                     let grant = sign_peer_relay_grant(
                         &self.root_sk,
                         PeerRelayGrantPayload {
@@ -640,8 +840,8 @@ impl ServerClusterState {
                     };
                     if let Ok(bytes) = encode_frame(&ready) {
                         let _ = socket.send_to(&bytes, src).await;
-                        if let Some(target) = self.peers.get(&target_device_id) {
-                            let _ = socket.send_to(&bytes, target.observed_addr).await;
+                        if let Some(ta) = target_addr {
+                            let _ = socket.send_to(&bytes, ta).await;
                         }
                     }
                 } else {
@@ -656,16 +856,128 @@ impl ServerClusterState {
                     }
                 }
             }
+            SignalEnvelope::DedicatedRelayTicketRequest {
+                session_id,
+                target_device_id,
+                ticket,
+                ..
+            } => {
+                let public_relay_opt = *self.public_relay_addr.read();
+                let Some(relay_addr) = public_relay_opt.filter(|_| self.relay.is_enabled()) else {
+                    let err = SignalEnvelope::Error {
+                        code: "NO_DEDICATED_RELAY_AVAILABLE".into(),
+                        message: "Dedicated server relay is disabled or unavailable".into(),
+                    };
+                    if let Ok(bytes) = encode_frame(&err) {
+                        let _ = socket.send_to(&bytes, src).await;
+                    }
+                    return Ok(());
+                };
+                match self
+                    .relay
+                    .allocate_vip_ticket_slot(&ticket, &self.root_vk, now)
+                {
+                    Ok(session_tag) => {
+                        let target_addr =
+                            self.peers.get(&target_device_id).map(|t| t.observed_addr);
+                        self.relay.register_slot_signal_peers(
+                            &session_tag,
+                            session_id,
+                            src,
+                            target_addr,
+                        );
+                        let grant = sign_peer_relay_grant(
+                            &self.root_sk,
+                            PeerRelayGrantPayload {
+                                grant_id: ticket.claims.ticket_id,
+                                session_tag,
+                                max_kbps: ticket.claims.max_rate_kbps.max(256),
+                                max_bytes: ticket.claims.max_bytes,
+                                expires_at_unix: ticket.claims.expires_at_unix,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let ready = SignalEnvelope::PeerRelayReady {
+                            session_id,
+                            relay_addr,
+                            session_tag,
+                            grant,
+                        };
+                        if let Ok(bytes) = encode_frame(&ready) {
+                            let _ = socket.send_to(&bytes, src).await;
+                            if let Some(ta) = target_addr {
+                                let _ = socket.send_to(&bytes, ta).await;
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        let err = SignalEnvelope::Error {
+                            code: "INVALID_RELAY_TICKET".into(),
+                            message: reason,
+                        };
+                        if let Ok(bytes) = encode_frame(&err) {
+                            let _ = socket.send_to(&bytes, src).await;
+                        }
+                    }
+                }
+            }
+            SignalEnvelope::PeerRelayEvict {
+                session_tag,
+                reason,
+            } => {
+                let targets = self
+                    .relay
+                    .active_drain_targets(now)
+                    .into_iter()
+                    .find(|(_, tag, _)| tag == &session_tag);
+                self.relay.release_slot(&session_tag);
+                if let Some((_, _, addrs)) = targets
+                    && let Ok(bytes) = encode_frame(&SignalEnvelope::PeerRelayEvict {
+                        session_tag,
+                        reason,
+                    })
+                {
+                    for addr in addrs {
+                        let _ = socket.send_to(&bytes, addr).await;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
     }
 }
 
+async fn dispatch_drain_notices(
+    socket: &UdpSocket,
+    draining_node_id: &str,
+    reason: &str,
+    targets: Vec<(Uuid, [u8; 16], Vec<SocketAddr>)>,
+) -> usize {
+    let mut sent = 0usize;
+    for (session_id, session_tag, addrs) in targets {
+        let notice = SignalEnvelope::RelayMigrateNotice {
+            session_id,
+            session_tag,
+            draining_node_id: draining_node_id.to_owned(),
+            reason: reason.to_owned(),
+        };
+        if let Ok(bytes) = encode_frame(&notice) {
+            for addr in addrs {
+                if socket.send_to(&bytes, addr).await.is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+    }
+    sent
+}
+
 pub async fn run_udp_loop(state: Arc<ServerClusterState>, socket: Arc<UdpSocket>) {
     if let Ok(local) = socket.local_addr() {
         state.local_udp_port.store(local.port(), Ordering::Relaxed);
     }
+    *state.active_udp_socket.write() = Some(Arc::clone(&socket));
     let mut buf = [0u8; 65535];
     while let Ok((n, src)) = socket.recv_from(&mut buf).await {
         let _ = state.handle_udp_packet(&socket, src, &buf[..n]).await;
@@ -726,8 +1038,35 @@ async fn healthz_handler(State(state): State<Arc<ServerClusterState>>) -> Json<H
     })
 }
 
-async fn get_netmap_handler(State(state): State<Arc<ServerClusterState>>) -> Json<SignedNetMap> {
-    Json(state.current_signed_netmap())
+fn parse_rev_query(uri: &Uri) -> Option<u64> {
+    let q = uri.query()?;
+    q.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "rev").then(|| v.parse::<u64>().ok()).flatten()
+    })
+}
+
+async fn get_netmap_handler(
+    headers: HeaderMap,
+    uri: Uri,
+    State(state): State<Arc<ServerClusterState>>,
+) -> Response {
+    let rev = state.revision.load(Ordering::SeqCst);
+    let etag = format!("\"rev-{rev}\"");
+    let matches_etag = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|part| {
+                let cleaned = part.trim().trim_start_matches("W/");
+                cleaned == etag || cleaned == format!("{rev}")
+            })
+        });
+    if matches_etag || parse_rev_query(&uri) == Some(rev) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+    }
+    let netmap = state.current_signed_netmap();
+    (StatusCode::OK, [(header::ETAG, etag)], Json(netmap)).into_response()
 }
 
 async fn upsert_node_handler(
@@ -1381,5 +1720,232 @@ mod tests {
         );
 
         ep.shutdown();
+    }
+
+    #[tokio::test]
+    async fn vip_relay_ticket_allocates_slot_and_rejects_replay() {
+        let state = ServerClusterState::new("vip-node-01", vec![]);
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        state.set_public_relay_addr(srv_addr);
+        let runner_state = Arc::clone(&state);
+        let runner_sock = Arc::clone(&srv_sock);
+        let srv_task = tokio::spawn(async move { run_udp_loop(runner_state, runner_sock).await });
+
+        let session_tag = [0x6Bu8; 16];
+        let now = ServerClusterState::now_unix();
+        let ticket = omnidesk_crypto::sign_relay_ticket(
+            &state.root_sk,
+            omnidesk_proto::RelayTicketClaims {
+                ticket_id: Uuid::new_v4(),
+                user_id: "user-vip-1".into(),
+                tier: "pro".into(),
+                session_tag,
+                max_rate_kbps: 24_000,
+                max_bytes: 100_000_000,
+                expires_at_unix: now + 600,
+            },
+        )
+        .unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let req = SignalEnvelope::DedicatedRelayTicketRequest {
+            session_id: Uuid::new_v4(),
+            requester_device_id: "100".into(),
+            target_device_id: "200".into(),
+            ticket: ticket.clone(),
+        };
+        client
+            .send_to(&encode_frame(&req).unwrap(), srv_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let (n1, _) = client.recv_from(&mut buf).await.unwrap();
+        let (resp1, _): (SignalEnvelope, _) = decode_frame(&buf[..n1]).unwrap();
+        assert!(matches!(
+            resp1,
+            SignalEnvelope::PeerRelayReady { session_tag: tag, .. } if tag == session_tag
+        ));
+
+        // Second submission of exact same ticket_id MUST be rejected as replay!
+        client
+            .send_to(&encode_frame(&req).unwrap(), srv_addr)
+            .await
+            .unwrap();
+        let (n2, _) = client.recv_from(&mut buf).await.unwrap();
+        let (resp2, _): (SignalEnvelope, _) = decode_frame(&buf[..n2]).unwrap();
+        assert!(matches!(
+            resp2,
+            SignalEnvelope::Error { code, .. } if code == "INVALID_RELAY_TICKET"
+        ));
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn draining_node_pushes_relay_migrate_notice_to_active_sessions() {
+        let node = SignalNodeInfo {
+            node_id: "sig-drain-01".into(),
+            region_id: "cn-east".into(),
+            host_domain: "localhost".into(),
+            ipv4_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            ipv6_addrs: vec![],
+            stun_alt_port: 0,
+            ws_port: 0,
+            node_pubkey: [0u8; 32],
+            status: NodeLifecycle::Online,
+            weight: 100,
+            telemetry: NodeTelemetry::default(),
+        };
+        let state = ServerClusterState::new("sig-drain-01", vec![node]);
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        state.set_public_relay_addr(srv_addr);
+        let runner_state = Arc::clone(&state);
+        let runner_sock = Arc::clone(&srv_sock);
+        let srv_task = tokio::spawn(async move { run_udp_loop(runner_state, runner_sock).await });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sid = Uuid::new_v4();
+        peer_a
+            .send_to(
+                &encode_frame(&SignalEnvelope::DedicatedRelayRequest {
+                    session_id: sid,
+                    requester_device_id: "111".into(),
+                    target_device_id: "222".into(),
+                    group_hash: None,
+                })
+                .unwrap(),
+                srv_addr,
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, _) = peer_a.recv_from(&mut buf).await.unwrap();
+        let (ready, _): (SignalEnvelope, _) = decode_frame(&buf[..n]).unwrap();
+        let tag = match ready {
+            SignalEnvelope::PeerRelayReady { session_tag, .. } => session_tag,
+            other => panic!("expected PeerRelayReady, got {other:?}"),
+        };
+
+        // Transition node to Draining -> must immediately push RelayMigrateNotice to active session!
+        let _ = state.set_node_lifecycle("sig-drain-01", NodeLifecycle::Draining);
+        let (n2, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peer_a.recv_from(&mut buf),
+        )
+        .await
+        .expect("RelayMigrateNotice")
+        .unwrap();
+        let (notice, _): (SignalEnvelope, _) = decode_frame(&buf[..n2]).unwrap();
+        assert!(matches!(
+            notice,
+            SignalEnvelope::RelayMigrateNotice {
+                session_id,
+                session_tag,
+                draining_node_id,
+                ..
+            } if session_id == sid && session_tag == tag && draining_node_id == "sig-drain-01"
+        ));
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stun_packet_pair_probe_returns_monotonic_dispersion_and_telemetry() {
+        let state = ServerClusterState::new("sig-probe-01", vec![]);
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let runner_state = Arc::clone(&state);
+        let runner_sock = Arc::clone(&srv_sock);
+        let srv_task = tokio::spawn(async move { run_udp_loop(runner_state, runner_sock).await });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx_id = [0x44u8; 12];
+        for seq in [0u8, 1u8] {
+            let probe = SignalEnvelope::StunPacketPairProbe {
+                tx_id,
+                seq,
+                sent_at_us: 10_000 + u64::from(seq) * 500,
+                padding: vec![0xAA; 1140],
+            };
+            client
+                .send_to(&encode_frame(&probe).unwrap(), srv_addr)
+                .await
+                .unwrap();
+        }
+        let mut buf = [0u8; 2048];
+        let mut recv_times = Vec::new();
+        for _ in 0..2 {
+            let (n, _) = client.recv_from(&mut buf).await.unwrap();
+            let (env, _): (SignalEnvelope, _) = decode_frame(&buf[..n]).unwrap();
+            if let SignalEnvelope::StunPacketPairReply { server_recv_us, .. } = env {
+                recv_times.push(server_recv_us);
+            } else {
+                panic!("expected StunPacketPairReply");
+            }
+        }
+        assert!(recv_times[1] >= recv_times[0]);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn netmap_http_endpoint_honors_etag_and_rev_304() {
+        let state = ServerClusterState::new("sig-etag-01", vec![]);
+        let app = build_http_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/v1/netmap");
+        let r1 = client.get(&url).send().await.unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        let etag = r1
+            .headers()
+            .get(reqwest::header::ETAG)
+            .expect("ETag present")
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let r2 = client
+            .get(&url)
+            .header(reqwest::header::IF_NONE_MATCH, etag.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        let rev = state.current_signed_netmap().payload.revision;
+        let r3 = client.get(format!("{url}?rev={rev}")).send().await.unwrap();
+        assert_eq!(r3.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn netmap_sync_request_bootstraps_stale_client() {
+        let state = ServerClusterState::new("sig-sync-01", vec![]);
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let runner_state = Arc::clone(&state);
+        let runner_sock = Arc::clone(&srv_sock);
+        let srv_task = tokio::spawn(async move { run_udp_loop(runner_state, runner_sock).await });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let req = encode_frame(&SignalEnvelope::NetMapSyncRequest {
+            current_revision: 0,
+        })
+        .unwrap();
+        client.send_to(&req, srv_addr).await.unwrap();
+        let mut buf = [0u8; 8192];
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        let (env, _): (SignalEnvelope, _) = decode_frame(&buf[..n]).unwrap();
+        assert!(matches!(env, SignalEnvelope::NetMapPush { .. }));
+        srv_task.abort();
     }
 }

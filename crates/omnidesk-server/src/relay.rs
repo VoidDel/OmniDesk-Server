@@ -12,11 +12,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use tokio::net::UdpSocket;
+use uuid::Uuid;
 
 pub const DEFAULT_RELAY_PORT: u16 = 36582;
 
 #[derive(Debug, Clone)]
 pub struct RelaySlot {
+    pub session_id: Option<Uuid>,
+    pub signal_peer_a: Option<SocketAddr>,
+    pub signal_peer_b: Option<SocketAddr>,
     pub leg_a: Option<SocketAddr>,
     pub leg_b: Option<SocketAddr>,
     pub expires_at_unix: i64,
@@ -30,11 +34,14 @@ pub struct RelaySlot {
 
 pub struct DedicatedBlindRelay {
     slots: DashMap<[u8; 16], RelaySlot>,
+    used_ticket_ids: DashMap<Uuid, i64>,
     relay_enabled: AtomicBool,
     max_relay_mbps: AtomicU32,
     window_second: AtomicI64,
     window_bytes: AtomicU64,
     prev_window_bytes: AtomicU64,
+    packets_forwarded: AtomicU64,
+    packets_dropped: AtomicU64,
 }
 
 impl Default for DedicatedBlindRelay {
@@ -47,11 +54,14 @@ impl DedicatedBlindRelay {
     pub fn new(enabled: bool, max_mbps: u32) -> Self {
         Self {
             slots: DashMap::new(),
+            used_ticket_ids: DashMap::new(),
             relay_enabled: AtomicBool::new(enabled),
             max_relay_mbps: AtomicU32::new(max_mbps.max(1)),
             window_second: AtomicI64::new(0),
             window_bytes: AtomicU64::new(0),
             prev_window_bytes: AtomicU64::new(0),
+            packets_forwarded: AtomicU64::new(0),
+            packets_dropped: AtomicU64::new(0),
         }
     }
 
@@ -76,6 +86,9 @@ impl DedicatedBlindRelay {
         self.slots.insert(
             session_tag,
             RelaySlot {
+                session_id: None,
+                signal_peer_a: None,
+                signal_peer_b: None,
                 leg_a: None,
                 leg_b: None,
                 expires_at_unix,
@@ -89,13 +102,60 @@ impl DedicatedBlindRelay {
         );
     }
 
+    /// Associates the signaling addresses of both session peers with an allocated relay slot so
+    /// server-initiated `Draining` notices can reach active sessions even before legs move.
+    pub fn register_slot_signal_peers(
+        &self,
+        session_tag: &[u8; 16],
+        session_id: Uuid,
+        peer_a: SocketAddr,
+        peer_b: Option<SocketAddr>,
+    ) {
+        if let Some(mut slot) = self.slots.get_mut(session_tag) {
+            slot.session_id = Some(session_id);
+            slot.signal_peer_a = Some(peer_a);
+            if peer_b.is_some() {
+                slot.signal_peer_b = peer_b;
+            }
+        }
+    }
+
+    /// Collects `(session_id, session_tag, peer_addrs)` for every non-expired active relay slot.
+    pub fn active_drain_targets(&self, now_unix: i64) -> Vec<(Uuid, [u8; 16], Vec<SocketAddr>)> {
+        self.slots
+            .retain(|_, slot| slot.expires_at_unix >= now_unix);
+        self.slots
+            .iter()
+            .filter_map(|entry| {
+                let s = entry.value();
+                let mut addrs = Vec::new();
+                for candidate in [s.signal_peer_a, s.signal_peer_b, s.leg_a, s.leg_b]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !addrs.contains(&candidate) {
+                        addrs.push(candidate);
+                    }
+                }
+                if addrs.is_empty() {
+                    return None;
+                }
+                Some((
+                    s.session_id.unwrap_or_else(Uuid::new_v4),
+                    *entry.key(),
+                    addrs,
+                ))
+            })
+            .collect()
+    }
+
     /// Releases an active relay slot immediately (e.g. after background P2P upgrade succeeds).
     pub fn release_slot(&self, session_tag: &[u8; 16]) -> bool {
         self.slots.remove(session_tag).is_some()
     }
 
-    /// Verifies a Control-Plane Ed25519 `SignedRelayTicket` in memory (`< 10 us`) and allocates a
-    /// rate-limited & quota-capped VIP blind relay slot (`doc/03 §4.2`).
+    /// Verifies a Control-Plane Ed25519 `SignedRelayTicket` in memory (`< 10 us`), enforces
+    /// one-time ticket anti-replay protection, and allocates a quota-capped VIP blind relay slot.
     pub fn allocate_vip_ticket_slot(
         &self,
         ticket: &SignedRelayTicket,
@@ -104,10 +164,22 @@ impl DedicatedBlindRelay {
     ) -> Result<[u8; 16], String> {
         verify_relay_ticket(root_vk, ticket, now_unix)
             .map_err(|e| format!("VIP relay ticket rejected: {e}"))?;
+        self.used_ticket_ids
+            .retain(|_, expires_at| *expires_at >= now_unix);
+        if self
+            .used_ticket_ids
+            .insert(ticket.claims.ticket_id, ticket.claims.expires_at_unix)
+            .is_some()
+        {
+            return Err("VIP relay ticket already redeemed (replay rejected)".to_owned());
+        }
         let tag = ticket.claims.session_tag;
         self.slots.insert(
             tag,
             RelaySlot {
+                session_id: None,
+                signal_peer_a: None,
+                signal_peer_b: None,
                 leg_a: None,
                 leg_b: None,
                 expires_at_unix: ticket.claims.expires_at_unix,
@@ -120,6 +192,16 @@ impl DedicatedBlindRelay {
             },
         );
         Ok(tag)
+    }
+
+    pub fn egress_loss_ratio(&self) -> f32 {
+        let forwarded = self.packets_forwarded.load(Ordering::Relaxed);
+        let dropped = self.packets_dropped.load(Ordering::Relaxed);
+        let total = forwarded.saturating_add(dropped);
+        if total == 0 {
+            return 0.0;
+        }
+        (dropped as f64 / total as f64).clamp(0.0, 1.0) as f32
     }
 
     pub fn active_relay_count(&self, now_unix: i64) -> u32 {
@@ -178,6 +260,7 @@ impl DedicatedBlindRelay {
             return None;
         };
         if !self.try_consume_bandwidth(raw.len() as u64, now_unix) {
+            self.packets_dropped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
 
@@ -191,6 +274,7 @@ impl DedicatedBlindRelay {
                 if let Some(cap) = slot.max_bytes
                     && slot.bytes_forwarded.saturating_add(pkt_len) > cap
                 {
+                    self.packets_dropped.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
                 if let Some(max_kbps) = slot.max_rate_kbps {
@@ -200,6 +284,7 @@ impl DedicatedBlindRelay {
                     }
                     let slot_cap = (u64::from(max_kbps) * 1_000 / 8).max(1500);
                     if slot.slot_window_bytes.saturating_add(pkt_len) > slot_cap {
+                        self.packets_dropped.fetch_add(1, Ordering::Relaxed);
                         return None;
                     }
                     slot.slot_window_bytes = slot.slot_window_bytes.saturating_add(pkt_len);
@@ -218,6 +303,9 @@ impl DedicatedBlindRelay {
         if remove_expired {
             self.slots.remove(&session_tag);
             return None;
+        }
+        if forward_to.is_some() {
+            self.packets_forwarded.fetch_add(1, Ordering::Relaxed);
         }
         forward_to
     }
