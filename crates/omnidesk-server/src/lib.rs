@@ -973,15 +973,61 @@ async fn dispatch_drain_notices(
     sent
 }
 
+/// Kernel socket buffer for the unified UDP port. Relay traffic from every session converges here;
+/// the Linux default (~208 KiB) and the Windows default (64 KiB) overflow on a few concurrent
+/// 1080p/4K keyframe bursts and turn into NACK retransmits.
+const UDP_SOCKET_BUFFER_BYTES: [usize; 3] = [8 << 20, 4 << 20, 1 << 20];
+
+/// Binds the unified UDP socket with enlarged kernel send and receive buffers.
+pub fn bind_tuned_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    for size in UDP_SOCKET_BUFFER_BYTES {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in UDP_SOCKET_BUFFER_BYTES {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    UdpSocket::from_std(sock.into())
+}
+
+/// Receive workers sharing the unified UDP socket, so relay forwarding uses more than one core
+/// and is not queued behind signaling work such as Ed25519 verification.
+fn udp_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 4)
+}
+
 pub async fn run_udp_loop(state: Arc<ServerClusterState>, socket: Arc<UdpSocket>) {
     if let Ok(local) = socket.local_addr() {
         state.local_udp_port.store(local.port(), Ordering::Relaxed);
     }
     *state.active_udp_socket.write() = Some(Arc::clone(&socket));
-    let mut buf = [0u8; 65535];
-    while let Ok((n, src)) = socket.recv_from(&mut buf).await {
-        let _ = state.handle_udp_packet(&socket, src, &buf[..n]).await;
+    // Workers live in this task's `JoinSet`: aborting the loop (port rebind) drops and aborts them.
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..udp_worker_count() {
+        let state = Arc::clone(&state);
+        let socket = Arc::clone(&socket);
+        workers.spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((n, src)) = socket.recv_from(&mut buf).await {
+                let _ = state.handle_udp_packet(&socket, src, &buf[..n]).await;
+            }
+        });
     }
+    while workers.join_next().await.is_some() {}
 }
 
 /// Secondary UDP STUN-Alt listener for RFC 5780 multi-port NAT mapping classification.

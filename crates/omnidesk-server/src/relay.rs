@@ -247,6 +247,10 @@ impl DedicatedBlindRelay {
 
     /// Processes a single outer blind relay UDP datagram, returning the destination peer address
     /// if paired and permitted by rate/enablement policy.
+    ///
+    /// Only datagrams that are actually forwarded count against the slot and node budgets, so
+    /// leg registrations, packets for unknown or expired tags and unpaired legs cannot use up the
+    /// node-wide relay bandwidth that real sessions depend on.
     pub fn resolve_forward_target(
         &self,
         src: SocketAddr,
@@ -259,55 +263,53 @@ impl DedicatedBlindRelay {
         let Ok((session_tag, _ciphertext)) = decode_blind_relay_packet(raw) else {
             return None;
         };
-        if !self.try_consume_bandwidth(raw.len() as u64, now_unix) {
-            self.packets_dropped.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
 
-        let mut remove_expired = false;
-        let mut forward_to = None;
-        if let Some(mut slot) = self.slots.get_mut(&session_tag) {
-            if slot.expires_at_unix < now_unix {
-                remove_expired = true;
-            } else {
-                let pkt_len = raw.len() as u64;
-                if let Some(cap) = slot.max_bytes
-                    && slot.bytes_forwarded.saturating_add(pkt_len) > cap
-                {
-                    self.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                if let Some(max_kbps) = slot.max_rate_kbps {
-                    if slot.slot_window_sec != now_unix {
-                        slot.slot_window_sec = now_unix;
-                        slot.slot_window_bytes = 0;
-                    }
-                    let slot_cap = (u64::from(max_kbps) * 1_000 / 8).max(1500);
-                    if slot.slot_window_bytes.saturating_add(pkt_len) > slot_cap {
-                        self.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                        return None;
-                    }
-                    slot.slot_window_bytes = slot.slot_window_bytes.saturating_add(pkt_len);
-                }
-                slot.last_packet_unix = now_unix;
-                slot.bytes_forwarded = slot.bytes_forwarded.saturating_add(pkt_len);
-                if slot.leg_a.is_none() || slot.leg_a == Some(src) {
-                    slot.leg_a = Some(src);
-                    forward_to = slot.leg_b;
-                } else if slot.leg_b.is_none() || slot.leg_b == Some(src) {
-                    slot.leg_b = Some(src);
-                    forward_to = slot.leg_a;
-                }
-            }
-        }
-        if remove_expired {
+        let mut slot = self.slots.get_mut(&session_tag)?;
+        if slot.expires_at_unix < now_unix {
+            drop(slot);
             self.slots.remove(&session_tag);
             return None;
         }
-        if forward_to.is_some() {
-            self.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+        slot.last_packet_unix = now_unix;
+        let forward_to = if slot.leg_a.is_none() || slot.leg_a == Some(src) {
+            slot.leg_a = Some(src);
+            slot.leg_b
+        } else if slot.leg_b.is_none() || slot.leg_b == Some(src) {
+            slot.leg_b = Some(src);
+            slot.leg_a
+        } else {
+            None
+        }?;
+
+        let pkt_len = raw.len() as u64;
+        if let Some(cap) = slot.max_bytes
+            && slot.bytes_forwarded.saturating_add(pkt_len) > cap
+        {
+            self.packets_dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
         }
-        forward_to
+        if let Some(max_kbps) = slot.max_rate_kbps {
+            if slot.slot_window_sec != now_unix {
+                slot.slot_window_sec = now_unix;
+                slot.slot_window_bytes = 0;
+            }
+            let slot_cap = (u64::from(max_kbps) * 1_000 / 8).max(1500);
+            if slot.slot_window_bytes.saturating_add(pkt_len) > slot_cap {
+                self.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+        if !self.try_consume_bandwidth(pkt_len, now_unix) {
+            self.packets_dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if slot.max_rate_kbps.is_some() {
+            slot.slot_window_bytes = slot.slot_window_bytes.saturating_add(pkt_len);
+        }
+        slot.bytes_forwarded = slot.bytes_forwarded.saturating_add(pkt_len);
+        self.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+        self.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+        Some(forward_to)
     }
 }
 
@@ -372,5 +374,31 @@ mod tests {
         );
 
         task.abort();
+    }
+
+    #[test]
+    fn only_forwarded_datagrams_consume_node_bandwidth() {
+        // 1 Mbps node cap = 125_000 bytes per second.
+        let relay = DedicatedBlindRelay::new(true, 1);
+        let now = 1_000;
+        let tag = [0x11; 16];
+        relay.allocate_slot(tag, now + 600, now);
+        let a: SocketAddr = "198.51.100.1:4000".parse().unwrap();
+        let b: SocketAddr = "198.51.100.2:4000".parse().unwrap();
+        let junk = encode_blind_relay_packet(&[0x99; 16], &[0u8; 1200]);
+        let unpaired = encode_blind_relay_packet(&tag, &[0u8; 1200]);
+
+        // Far more than one second's budget of unknown-tag and unpaired-leg traffic.
+        for _ in 0..500 {
+            assert!(relay.resolve_forward_target(b, &junk, now).is_none());
+            assert!(relay.resolve_forward_target(a, &unpaired, now).is_none());
+        }
+        assert_eq!(relay.used_bandwidth_bps(now), 0);
+
+        // Once B pairs, its frames to A still fit in the untouched budget.
+        let frame = encode_blind_relay_packet(&tag, &[0u8; 1200]);
+        assert_eq!(relay.resolve_forward_target(b, &frame, now), Some(a));
+        assert_eq!(relay.resolve_forward_target(a, &frame, now), Some(b));
+        assert!(relay.used_bandwidth_bps(now) > 0);
     }
 }

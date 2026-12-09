@@ -21,6 +21,7 @@ omnidesk-crypto = { path = "crates/omnidesk-crypto" }
 tokio = { version = "1", features = ["full"] }
 bytes = { version = "1", features = ["serde"] }
 parking_lot = "0.12"
+socket2 = "0.6"
 dashmap = "6"
 
 serde = { version = "1", features = ["derive"] }

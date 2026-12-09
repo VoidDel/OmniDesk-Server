@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::AbortHandle;
 
-use crate::{ServerClusterState, build_http_router, run_stun_alt_loop, run_udp_loop};
+use crate::{
+    ServerClusterState, bind_tuned_udp_socket, build_http_router, run_stun_alt_loop, run_udp_loop,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPortState {
@@ -119,7 +121,7 @@ impl DynamicEndpointSupervisor {
         }
 
         let udp_target = SocketAddr::new(self.bind_ip, requested_udp_port);
-        let udp_sock = match UdpSocket::bind(udp_target).await {
+        let udp_sock = match bind_tuned_udp_socket(udp_target) {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 let msg = format!("unable to bind UDP {udp_target}: {e}");
