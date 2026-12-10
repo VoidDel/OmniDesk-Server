@@ -1,32 +1,29 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/omnidesk-proto",
-    "crates/omnidesk-crypto",
     "crates/omnidesk-server",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 authors = ["OmniDesk Contributors"]
 publish = false
 
 [workspace.dependencies]
-omnidesk-proto = { path = "crates/omnidesk-proto" }
-omnidesk-crypto = { path = "crates/omnidesk-crypto" }
+# Both live in the OmniDesk repository. Keep the two revisions equal.
+omnidesk-proto = { git = "https://github.com/VoidDel/OmniDesk.git", rev = "40b8958ac5fb6b91d6e333395eb187a3ec5d011f" }
+omnidesk-crypto = { git = "https://github.com/VoidDel/OmniDesk.git", rev = "40b8958ac5fb6b91d6e333395eb187a3ec5d011f" }
 
 tokio = { version = "1", features = ["full"] }
-bytes = { version = "1", features = ["serde"] }
 parking_lot = "0.12"
 socket2 = "0.6"
 dashmap = "6"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-bincode = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -35,17 +32,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4", features = ["derive", "env"] }
 
 ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "serde"] }
-chacha20poly1305 = "0.10"
-aes-gcm = "0.10"
-hkdf = "0.12"
-sha2 = "0.10"
-sha1 = "0.10"
-hmac = "0.12"
-blake3 = "1"
-argon2 = "0.5"
 rand = "0.8"
-zeroize = { version = "1", features = ["derive"] }
 hex = "0.4"
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }

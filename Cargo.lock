@@ -1126,7 +1126,8 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-crypto"
-version = "0.1.0"
+version = "0.3.0"
+source = "git+https://github.com/VoidDel/OmniDesk.git?rev=40b8958ac5fb6b91d6e333395eb187a3ec5d011f#40b8958ac5fb6b91d6e333395eb187a3ec5d011f"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1134,6 +1135,7 @@ dependencies = [
  "blake3",
  "chacha20poly1305",
  "ed25519-dalek",
+ "hex",
  "hkdf",
  "hmac",
  "omnidesk-proto",
@@ -1149,7 +1151,8 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-proto"
-version = "0.1.0"
+version = "0.3.0"
+source = "git+https://github.com/VoidDel/OmniDesk.git?rev=40b8958ac5fb6b91d6e333395eb187a3ec5d011f#40b8958ac5fb6b91d6e333395eb187a3ec5d011f"
 dependencies = [
  "bincode",
  "bytes",

@@ -16,14 +16,14 @@ Single-port multiplexed signaling, STUN, `ChaCha20-Poly1305` end-to-end encrypte
 ```text
 omnidesk-server/
 ├─ crates/
-│  ├─ omnidesk-proto/       # Shared wire framing, SignedNetMap & SignalEnvelope definitions
-│  ├─ omnidesk-crypto/      # Ed25519 root CA, NetMap & PeerRelay grant signing/verification
 │  └─ omnidesk-server/      # Single-port UDP mux, dynamic hot-rebind supervisor & Axum WS coordinator
 ├─ deploy/
 │  └─ systemd/              # Linux systemd service unit (dynamic port ready)
 ├─ Dockerfile               # Multi-stage Bookworm container image (single port 36580)
 └─ docker-compose.yml       # Multi-region cluster deployment template
 ```
+
+The wire format (`omnidesk-proto`) and signing (`omnidesk-crypto`) come from the [OmniDesk](https://github.com/VoidDel/OmniDesk) repository, pinned by `rev` in `Cargo.toml`.
 
 ## Quick Start
 

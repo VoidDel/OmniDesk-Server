@@ -1,5 +1,5 @@
 # Multi-stage build for OmniDesk single-port multiplexed server (Signaling + STUN + E2EE Blind Relay + WS).
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.89-bookworm AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
