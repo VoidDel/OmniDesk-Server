@@ -16,6 +16,18 @@ use uuid::Uuid;
 
 pub const DEFAULT_RELAY_PORT: u16 = 36582;
 
+/// Most one session is told to use without a ticket, the same as the smallest paid ticket. The
+/// node's capacity is no guide: it is 200 Mbps until somebody sets it, also on a server whose
+/// uplink carries far less, and clients that believed it would drown the screen in file data.
+pub const DEFAULT_SESSION_MBPS: u32 = 24;
+
+/// Clients take a larger grant for the capacity of the whole node, which is what servers used to
+/// report, and fall back to their own limit.
+pub const MAX_SESSION_MBPS: u32 = 100;
+
+/// Both ends of a session send a heartbeat every 2 s and give up after 10 s of silence.
+const IN_USE_SECS: i64 = 10;
+
 #[derive(Debug, Clone)]
 pub struct RelaySlot {
     pub session_id: Option<Uuid>,
@@ -37,6 +49,7 @@ pub struct DedicatedBlindRelay {
     used_ticket_ids: DashMap<Uuid, i64>,
     relay_enabled: AtomicBool,
     max_relay_mbps: AtomicU32,
+    session_mbps: AtomicU32,
     window_second: AtomicI64,
     window_bytes: AtomicU64,
     prev_window_bytes: AtomicU64,
@@ -57,6 +70,7 @@ impl DedicatedBlindRelay {
             used_ticket_ids: DashMap::new(),
             relay_enabled: AtomicBool::new(enabled),
             max_relay_mbps: AtomicU32::new(max_mbps.max(1)),
+            session_mbps: AtomicU32::new(DEFAULT_SESSION_MBPS),
             window_second: AtomicI64::new(0),
             window_bytes: AtomicU64::new(0),
             prev_window_bytes: AtomicU64::new(0),
@@ -80,6 +94,27 @@ impl DedicatedBlindRelay {
     pub fn set_max_mbps(&self, mbps: u32) {
         self.max_relay_mbps
             .store(mbps.clamp(1, 100_000), Ordering::Relaxed);
+    }
+
+    /// Sets the most one session is granted without a ticket.
+    pub fn set_session_mbps(&self, mbps: u32) {
+        self.session_mbps
+            .store(mbps.clamp(1, MAX_SESSION_MBPS), Ordering::Relaxed);
+    }
+
+    /// What to grant a session that starts now without a ticket: an equal share of the node among
+    /// the sessions using it, up to the limit for one session.
+    ///
+    /// Clients keep to it on their own. The relay does not enforce it, because the share of a
+    /// running session cannot be raised again when others leave; the node's capacity still holds.
+    pub fn new_session_kbps(&self, now_unix: i64) -> u32 {
+        let in_use = self
+            .slots
+            .iter()
+            .filter(|slot| slot.leg_b.is_some() && slot.last_packet_unix >= now_unix - IN_USE_SECS)
+            .count() as u32;
+        let share = self.max_mbps().saturating_mul(1000) / (in_use + 1);
+        share.min(self.session_mbps.load(Ordering::Relaxed) * 1000)
     }
 
     pub fn allocate_slot(&self, session_tag: [u8; 16], expires_at_unix: i64, now_unix: i64) {
@@ -374,6 +409,33 @@ mod tests {
         );
 
         task.abort();
+    }
+
+    #[test]
+    fn a_new_session_is_granted_its_share_of_the_node() {
+        let relay = DedicatedBlindRelay::default();
+        let now = 1_000;
+        // The node's capacity is not one session's.
+        assert_eq!(relay.new_session_kbps(now), 24_000);
+        relay.set_session_mbps(60);
+        assert_eq!(relay.new_session_kbps(now), 60_000);
+        relay.set_session_mbps(500);
+        assert_eq!(relay.new_session_kbps(now), 100_000);
+
+        relay.set_max_mbps(40);
+        assert_eq!(relay.new_session_kbps(now), 40_000);
+        let a: SocketAddr = "198.51.100.1:4000".parse().unwrap();
+        let b: SocketAddr = "198.51.100.2:4000".parse().unwrap();
+        let tag = [0x11; 16];
+        relay.allocate_slot(tag, now + 3600, now);
+        let packet = encode_blind_relay_packet(&tag, b"x");
+        relay.resolve_forward_target(a, &packet, now);
+        // A slot with one end is not a session yet.
+        assert_eq!(relay.new_session_kbps(now), 40_000);
+        relay.resolve_forward_target(b, &packet, now);
+        assert_eq!(relay.new_session_kbps(now), 20_000);
+        // Slots stay for an hour after their session ended.
+        assert_eq!(relay.new_session_kbps(now + 60), 40_000);
     }
 
     #[test]

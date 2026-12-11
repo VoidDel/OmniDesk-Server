@@ -61,6 +61,16 @@ cargo run --release -p omnidesk-server -- \
 cargo run --release -p omnidesk-server -- --key-dir ./data --print-pubkey
 ```
 
+### Relay Bandwidth per Session
+
+A session relayed without a ticket is told how much it may use: an equal share of the node's relay bandwidth (set in the console) among the sessions using it, at most 24 Mbps. Clients keep file transfers and the screen within that. If the server's real uplink is faster, raise the limit (1-100):
+
+```bash
+omnidesk-server --relay-session-mbps 60   # or OMNIDESK_RELAY_SESSION_MBPS=60
+```
+
+If the real uplink is slower than 24 Mbps, set the node's relay bandwidth in the console to what it can carry. Nodes start at 200 Mbps there, whatever the server can do.
+
 ## License
 
 [MIT](./LICENSE)

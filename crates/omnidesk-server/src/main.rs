@@ -5,6 +5,7 @@ use omnidesk_server::{
     console_sync::{ConsoleEnrollmentConfig, spawn_console_sync_loop},
     endpoint::{DynamicEndpointSupervisor, load_persisted_port},
     load_or_generate_root_keypair,
+    relay::{DEFAULT_SESSION_MBPS, MAX_SESSION_MBPS},
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -62,6 +63,16 @@ struct Cli {
     /// Lock port in bridged container environments (prevents remote port hot-rebinding).
     #[arg(long, env = "OMNIDESK_FIXED_PORT", default_value_t = false)]
     fixed_port: bool,
+
+    /// Most one relayed session is told to use without a ticket, in Mbps (1-100). Raise it only
+    /// if the server's real uplink carries that much.
+    #[arg(
+        long,
+        env = "OMNIDESK_RELAY_SESSION_MBPS",
+        default_value_t = DEFAULT_SESSION_MBPS,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SESSION_MBPS))
+    )]
+    relay_session_mbps: u32,
 
     /// Print the cluster Ed25519 root public key (hex) and exit.
     #[arg(long)]
@@ -135,6 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.admin_token,
         vec![],
     );
+    state.relay.set_session_mbps(cli.relay_session_mbps);
     state.upsert_node(SignalNodeInfo {
         node_id: effective_node_id.clone(),
         region_id: cli.region.clone(),

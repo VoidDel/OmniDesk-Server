@@ -753,7 +753,7 @@ impl ServerClusterState {
                             PeerRelayGrantPayload {
                                 grant_id: Uuid::new_v4(),
                                 session_tag,
-                                max_kbps: self.relay.max_mbps().saturating_mul(1000),
+                                max_kbps: self.relay.new_session_kbps(now),
                                 max_bytes: 10 * 1024 * 1024 * 1024,
                                 expires_at_unix,
                             },
@@ -825,7 +825,7 @@ impl ServerClusterState {
                         PeerRelayGrantPayload {
                             grant_id: Uuid::new_v4(),
                             session_tag,
-                            max_kbps: self.relay.max_mbps().saturating_mul(1000),
+                            max_kbps: self.relay.new_session_kbps(now),
                             max_bytes: 10 * 1024 * 1024 * 1024,
                             expires_at_unix,
                         },
@@ -1740,8 +1740,13 @@ mod tests {
             SignalEnvelope::PeerRelayReady {
                 session_id,
                 session_tag,
+                grant,
                 ..
-            } if session_id == sid => session_tag,
+            } if session_id == sid => {
+                // This session's allowance, not the node's 200 Mbps.
+                assert_eq!(grant.payload.max_kbps, 24_000);
+                session_tag
+            }
             other => panic!("unexpected envelope: {other:?}"),
         };
 
